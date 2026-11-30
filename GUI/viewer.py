@@ -274,6 +274,91 @@ def _rotation_about(axis, angle):
 
 
 # --------------------------------------------------------------------------- #
+# Multi-frame scenarios (TEST4-style split files -> one document per frame)
+# --------------------------------------------------------------------------- #
+# A scenario is a folder of four JSONs sharing a <PREFIX>:
+#   <PREFIX>_camera.json            {H, W, FOV_H, FOV_V}   (FOV in DEGREES)
+#   <PREFIX>_camera_view.json       {"camera_view":  [ {id, nose, tail, ...}, ]}
+#   <PREFIX>_coords_wrt_camera.json {"coords_wrt_camera": [ {id, nose, ...}, ]}
+#   <PREFIX>_metadata.json          {"metadata": [ {id, range, velocity_*}, ]}
+# Each frame is turned into a standard single-document (the schema the rest of
+# the viewer already works on); only the four rendered keypoints are used.
+SCENARIO_KP = {  # source keypoint name -> (3D key, 2D key)
+    "tail": ("P1_tail", "p1_tail"),
+    "nose": ("P2_nose", "p2_nose"),
+    "left_wing": ("P3_left_wing", "p3_left_wing"),
+    "right_wing": ("P4_right_wing", "p4_right_wing"),
+}
+
+
+def load_scenario(folder):
+    """Load a multi-frame scenario folder into aligned per-frame records.
+
+    Returns a dict ``{camera, views, coords, meta, folder, prefix, n}`` where
+    ``n`` is the common frame count (``meta`` is ``None`` if no metadata file).
+    """
+    import glob
+    view_files = sorted(glob.glob(os.path.join(folder, "*_camera_view.json")))
+    if not view_files:
+        raise FileNotFoundError(
+            f"no *_camera_view.json in {folder}")
+    vf = view_files[0]
+    prefix = os.path.basename(vf)[:-len("_camera_view.json")]
+
+    def _p(suffix):
+        return os.path.join(folder, prefix + suffix)
+
+    camera = aio.load_json(_p("_camera.json"))
+    views = aio.load_json(vf)["camera_view"]
+    coords = aio.load_json(_p("_coords_wrt_camera.json"))["coords_wrt_camera"]
+    meta_path = _p("_metadata.json")
+    meta = (aio.load_json(meta_path)["metadata"]
+            if os.path.exists(meta_path) else None)
+
+    n = min(len(views), len(coords))
+    if meta is not None:
+        n = min(n, len(meta))
+    return {"camera": camera, "views": views, "coords": coords, "meta": meta,
+            "folder": folder, "prefix": prefix, "n": n}
+
+
+def scenario_doc(scn, i):
+    """Build the standard reconstruction document for scenario frame ``i``."""
+    cam = scn["camera"]
+    view = scn["views"][i]
+    coords = scn["coords"][i]
+    meta = scn["meta"][i] if scn["meta"] is not None else None
+
+    doc = {
+        "Camera_parameters": {
+            "fov_X_deg": float(cam["FOV_H"]),   # FOV_H/FOV_V are degrees
+            "fov_Y_deg": float(cam["FOV_V"]),
+            "H_pixels": int(cam["H"]),
+            "W_pixels": int(cam["W"]),
+        },
+        "Coordinates_3D": {},
+        "Coordinates_2D": {},
+    }
+    # The dataset uses a Y-up (left-handed) camera frame; this viewer's pinhole
+    # model uses the standard Y-down convention. Negating Y on every 3D vector
+    # converts between them and makes project_pixel(3D) reproduce the dataset's
+    # own stored 2D exactly (verified on all four keypoints).
+    def _yflip(v):
+        return None if v is None else [v[0], -v[1], v[2]]
+
+    for src, (k3, k2) in SCENARIO_KP.items():
+        doc["Coordinates_3D"][k3] = aio.variant_block(
+            aio.VARIANTS_3D, GT=aio.vec3(_yflip(coords[src])))
+        doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(view[src]))
+    # Velocity + range come from the metadata (per the dataset's own fields).
+    vel_gt = meta["velocity_wrt_camera_rotating"] if meta else None
+    rng_gt = meta["range"] if meta else None
+    doc["Velocity_vector_3D"] = aio.variant_block(GT=aio.vel(_yflip(vel_gt)))
+    doc["Range_meters"] = aio.variant_block(GT=aio.scalar(rng_gt))
+    return doc
+
+
+# --------------------------------------------------------------------------- #
 # Custom widgets (matplotlib has no native grid-of-checkboxes or dropdown)
 # --------------------------------------------------------------------------- #
 class CheckGrid:
@@ -416,6 +501,8 @@ class AircraftViewer:
         self._prefs_path = prefs_path or self._default_prefs_path()
         self.doc = aio.load_json(self.path)
         self._ensure_gt_2d_consistent()
+        self._scenario = None      # loaded multi-frame scenario (or None)
+        self._frame_idx = 0        # current frame within the scenario
         self.view = "2D"
         self.show_legends = True
         self.show_local_axes = True
@@ -607,10 +694,14 @@ class AircraftViewer:
                 fixed.append(el)
         return fixed
 
-    def _ensure_gt_2d_consistent(self):
-        """Run the GT 2D check after a load; pop an info box if it corrected."""
+    def _ensure_gt_2d_consistent(self, show=True):
+        """Run the GT 2D check after a load; pop an info box if it corrected.
+
+        ``show=False`` (used when stepping through a scenario) applies the same
+        correction silently, so no box pops on every frame change.
+        """
         fixed = self._check_gt_2d_consistency()
-        if fixed:
+        if fixed and show:
             self._show_info(
                 "2D GT corrected",
                 "The 2D GT points in the loaded JSON did not match the "
@@ -714,6 +805,27 @@ class AircraftViewer:
             0.015, 0.283, self._status_text(), fontsize=7, va="top",
             family="monospace")
 
+        # Scenario (multi-frame) controls, lower-left corner.
+        self.fig.text(0.015, 0.252, "Scenario (multi-frame)", fontsize=9,
+                      fontweight="bold")
+        ax_lsc = self.fig.add_axes([0.015, 0.205, 0.11, 0.045])
+        self._btn_load_scn = Button(ax_lsc, "Load Scenario")
+        self._btn_load_scn.on_clicked(self._on_load_scenario)
+        ax_sall = self.fig.add_axes([0.13, 0.205, 0.075, 0.045])
+        self._btn_save_all = Button(ax_sall, "Save All")
+        self._btn_save_all.on_clicked(self._on_save_all)
+        ax_prev = self.fig.add_axes([0.015, 0.15, 0.072, 0.045])
+        self._btn_prev = Button(ax_prev, "Prev")
+        self._btn_prev.on_clicked(lambda _e: self._on_frame_step(-1))
+        ax_next = self.fig.add_axes([0.095, 0.15, 0.072, 0.045])
+        self._btn_next = Button(ax_next, "Next")
+        self._btn_next.on_clicked(lambda _e: self._on_frame_step(1))
+        for btn in (self._btn_load_scn, self._btn_save_all,
+                    self._btn_prev, self._btn_next):
+            btn.label.set_fontsize(8)
+        self._frame_status = self.fig.text(
+            0.175, 0.165, "frame –/–", fontsize=9, family="monospace")
+
         # Dropdown created last so its expanded list axes is on top of every
         # other widget in z-order. The rect positions the header at the top of
         # the left panel; the list opens downward over the check grid.
@@ -750,9 +862,19 @@ class AircraftViewer:
         path = self._ask_open()
         if not path:
             return
-        self.path = path
-        self.doc = aio.load_json(path)
-        self._ensure_gt_2d_consistent()
+        self._scenario = None           # a single-file load leaves scenario mode
+        self._install_doc(aio.load_json(path), path)
+
+    def _install_doc(self, doc, path_label, silent_gt2d=False):
+        """Make ``doc`` the live document and refresh everything around it.
+
+        Shared by single-file loads (``_on_load``) and scenario frame steps
+        (``_apply_scenario_frame``, which passes ``silent_gt2d=True`` so the
+        GT-2D correction does not pop a box on every frame).
+        """
+        self.path = path_label
+        self.doc = doc
+        self._ensure_gt_2d_consistent(show=not silent_gt2d)
         self._undo_stack = []
         self._last_solve_source = None
         self.algo_params = self._startup_algo_params()
@@ -761,9 +883,49 @@ class AircraftViewer:
             self._edit_anchor = self._scheme_anchor()
         self._init_visibility()
         self._status.set_text(self._status_text())
+        self._update_frame_status()
         self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
+
+    # ----------------------------------------------- multi-frame scenarios #
+    def _on_load_scenario(self, _event):
+        folder = self._ask_folder()
+        if not folder:
+            return
+        try:
+            self._scenario = load_scenario(folder)
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"scenario load failed: {exc}")
+            self.fig.canvas.draw_idle()
+            return
+        self._frame_idx = 0
+        self._apply_scenario_frame()
+
+    def _apply_scenario_frame(self):
+        """Install the current scenario frame as the live document."""
+        scn = self._scenario
+        doc = scenario_doc(scn, self._frame_idx)
+        label = os.path.join(scn["folder"], scn["prefix"].rstrip("_"))
+        self._install_doc(doc, label, silent_gt2d=True)
+
+    def _on_frame_step(self, delta):
+        """Prev/Next: step the current frame, wrapping around the ends."""
+        if self._scenario is None:
+            return
+        self._frame_idx = (self._frame_idx + delta) % self._scenario["n"]
+        self._apply_scenario_frame()
+
+    def _on_save_all(self, _event):
+        self._show_info("Save All", "Saving a solution for every scenario "
+                        "frame is not implemented yet.")
+
+    def _update_frame_status(self):
+        if self._scenario is None:
+            self._frame_status.set_text("frame –/–")
+        else:
+            self._frame_status.set_text(
+                f"frame {self._frame_idx + 1} / {self._scenario['n']}")
 
     def _solve(self):
         """Run the solver with the current algorithm parameters.
@@ -959,6 +1121,20 @@ class AircraftViewer:
             path = filedialog.askopenfilename(
                 title="Open reconstruction JSON", initialdir=_ROOT,
                 filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+            root.destroy()
+            return path
+        except Exception:
+            return None
+
+    @staticmethod
+    def _ask_folder():
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            path = filedialog.askdirectory(
+                title="Open scenario folder", initialdir=_ROOT)
             root.destroy()
             return path
         except Exception:
