@@ -223,17 +223,20 @@ GT2D_TOL_PX = 1e-6
 # ----- Noisy_GT re-sampling (Noise Up / Noise Down + target radio) ---------- #
 # Each press re-samples the selected Noisy_GT block from GT + N(0, sigma):
 #   2D       : per-axis pixels;
-#   Velocity : per-axis on the unit direction, then re-normalized -- the cap
-#              0.5 already means a ~30-40 deg typical direction error;
+#   Velocity : an ANGULAR direction error, sigma in DEGREES -- the GT direction
+#              is rotated by N(0, sigma deg) about a random perpendicular axis,
+#              keeping the magnitude. Only the direction feeds the solver, so
+#              the noise must be magnitude-independent (a per-axis absolute
+#              sigma would be ~0.7 deg on a 40 m/s vector but ~26 deg on a unit
+#              one -- the same cap behaving wildly differently per dataset);
 #   Range    : metres, clamped positive -- the cap 500 m is ~25% of the ~2 km
 #              range.
 # Sigma is multiplied/divided by NOISE_FACTOR per press; below "min" the Down
 # press snaps to exactly 0 (Noisy_GT == GT) and Up restarts at "min".
-# Defaults match generate_input's SIGMA_2D / SIGMA_V / SIGMA_RANGE.
 NOISE_FACTOR = 1.5
 NOISE_PARAMS = {
     "2D":       {"default": 1.5,  "min": 0.5,   "max": 100.0, "unit": " px"},
-    "Velocity": {"default": 0.01, "min": 0.001, "max": 0.5,   "unit": ""},
+    "Velocity": {"default": 2.0,  "min": 0.5,   "max": 45.0,  "unit": "°"},
     "Range":    {"default": 10.0, "min": 1.0,   "max": 500.0, "unit": " m"},
 }
 EDIT_HELP = ("mouse:  L-drag rotate   M-drag pan   scroll zoom   (camera)\n"
@@ -289,6 +292,8 @@ SCENARIO_KP = {  # source keypoint name -> (3D key, 2D key)
     "left_wing": ("P3_left_wing", "p3_left_wing"),
     "right_wing": ("P4_right_wing", "p4_right_wing"),
 }
+SCENARIO_JUMP = 20       # frames stepped by the "<<" / ">>" buttons
+PLAY_MAX_STEPS = 500     # Play spans the scenario in at most this many ticks
 
 
 def load_scenario(folder):
@@ -325,7 +330,6 @@ def load_scenario(folder):
 def scenario_doc(scn, i):
     """Build the standard reconstruction document for scenario frame ``i``."""
     cam = scn["camera"]
-    view = scn["views"][i]
     coords = scn["coords"][i]
     meta = scn["meta"][i] if scn["meta"] is not None else None
 
@@ -342,16 +346,21 @@ def scenario_doc(scn, i):
     # The dataset uses a Y-up (left-handed) camera frame; this viewer's pinhole
     # model uses the standard Y-down convention. Negating Y on every 3D vector
     # converts between them and makes project_pixel(3D) reproduce the dataset's
-    # own stored 2D exactly (verified on all four keypoints).
+    # own stored 2D (verified on all four keypoints, to ~0.005 px). We take the
+    # 2D GT as that exact projection so the viewer's 2D==projection invariant
+    # holds and scenario navigation needs no per-frame consistency correction.
     def _yflip(v):
         return None if v is None else [v[0], -v[1], v[2]]
 
+    fx, fy, cx, cy = aio.camera_intrinsics(doc["Camera_parameters"])
     for src, (k3, k2) in SCENARIO_KP.items():
+        P = _yflip(coords[src])
         doc["Coordinates_3D"][k3] = aio.variant_block(
-            aio.VARIANTS_3D, GT=aio.vec3(_yflip(coords[src])))
-        doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(view[src]))
+            aio.VARIANTS_3D, GT=aio.vec3(P))
+        px = aio.project_pixel(np.asarray(P, dtype=float), fx, fy, cx, cy)
+        doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(px))
     # Velocity + range come from the metadata (per the dataset's own fields).
-    vel_gt = meta["velocity_wrt_camera_rotating"] if meta else None
+    vel_gt = meta["velocity_wrt_camera"] if meta else None
     rng_gt = meta["range"] if meta else None
     doc["Velocity_vector_3D"] = aio.variant_block(GT=aio.vel(_yflip(vel_gt)))
     doc["Range_meters"] = aio.variant_block(GT=aio.scalar(rng_gt))
@@ -503,6 +512,9 @@ class AircraftViewer:
         self._ensure_gt_2d_consistent()
         self._scenario = None      # loaded multi-frame scenario (or None)
         self._frame_idx = 0        # current frame within the scenario
+        self._playing = False      # Play/Pause auto-advance state
+        self._play_timer = None    # matplotlib canvas timer driving playback
+        self._save_all_enabled = False  # Save All gated on a full solve
         self.view = "2D"
         self.show_legends = True
         self.show_local_axes = True
@@ -511,7 +523,11 @@ class AircraftViewer:
         self._edit_anchor = None   # frozen virtual-scene anchor (edit view)
         self.noise_target = "2D"   # radio: which Noisy_GT block to re-sample
         self.noise_sigma = {t: p["default"] for t, p in NOISE_PARAMS.items()}
-        self._rng = np.random.default_rng()
+        # Noise is reproducible: each sample's RNG is seeded from
+        # (base, frame, target, sigma), so the same noise level on the same
+        # frame/component always yields the same Noisy_GT (across presses and
+        # runs). See _sample_noisy_doc.
+        self._noise_seed = 0
         self._last_solve_source = None  # last solve's input variant; it is the
                                         # error reference of the 2D-results view
         # Algorithm parameters (Set Algo Params form). Priority: built-in
@@ -528,6 +544,7 @@ class AircraftViewer:
         self._scene3d_drawn = False
         self._scene3d_kind = None   # "scheme" | "results": 3D scenes differ in
                                     # scale, so the kept camera is per-kind
+        self._refit_3d = False      # next 3D render re-fits limits (keeps angle)
         self._home3d = None
 
     @staticmethod
@@ -765,41 +782,46 @@ class AircraftViewer:
             lbl.set_fontsize(9)
         self._leg_check.on_clicked(self._on_checkbox)
 
-        ax_load = self.fig.add_axes([0.015, 0.475, 0.072, 0.045])
+        # Load / Solve / Save -- same order as the scenario row below.
+        ax_load = self.fig.add_axes([0.015, 0.475, 0.078, 0.045])
         self._btn_load = Button(ax_load, "Load JSON")
         self._btn_load.on_clicked(self._on_load)
-        ax_save = self.fig.add_axes([0.095, 0.475, 0.072, 0.045])
-        self._btn_save = Button(ax_save, "Save JSON")
-        self._btn_save.on_clicked(self._on_save)
-        ax_slv = self.fig.add_axes([0.175, 0.475, 0.088, 0.045])
+        ax_slv = self.fig.add_axes([0.097, 0.475, 0.078, 0.045])
         self._btn_solve = Button(ax_slv, "Solve")
         self._btn_solve.on_clicked(lambda _e: self._solve())
+        ax_save = self.fig.add_axes([0.179, 0.475, 0.078, 0.045])
+        self._btn_save = Button(ax_save, "Save JSON")
+        self._btn_save.on_clicked(self._on_save)
 
-        ax_prm = self.fig.add_axes([0.015, 0.42, 0.104, 0.045])
-        self._btn_params = Button(ax_prm, "Set Algo Params")
-        self._btn_params.on_clicked(self._on_set_params)
-        ax_nu = self.fig.add_axes([0.127, 0.42, 0.064, 0.045])
+        # Noise Up/Down stacked (Up above Down) to the left of the target radio.
+        ax_nu = self.fig.add_axes([0.015, 0.350, 0.072, 0.042])
         self._btn_noise_up = Button(ax_nu, "Noise Up")
         self._btn_noise_up.on_clicked(lambda _e: self._on_noise(up=True))
-        ax_nd = self.fig.add_axes([0.199, 0.42, 0.064, 0.045])
+        ax_nd = self.fig.add_axes([0.015, 0.303, 0.072, 0.042])
         self._btn_noise_down = Button(ax_nd, "Noise Down")
         self._btn_noise_down.on_clicked(lambda _e: self._on_noise(up=False))
 
-        for btn in (self._btn_load, self._btn_save, self._btn_solve,
-                    self._btn_params, self._btn_noise_up,
-                    self._btn_noise_down):
-            btn.label.set_fontsize(8)
-
         # Noise target: which Noisy_GT block the Noise Up/Down buttons act on.
-        self.fig.text(0.015, 0.398, "Noise target", fontsize=8,
+        self.fig.text(0.097, 0.400, "Noise target", fontsize=8,
                       fontweight="bold")
-        ax_nt = self.fig.add_axes([0.015, 0.295, 0.10, 0.10])
+        ax_nt = self.fig.add_axes([0.097, 0.297, 0.078, 0.100])
         ax_nt.set_facecolor("#f2f2f2")
         self._noise_radio = RadioButtons(ax_nt, list(NOISE_PARAMS),
                                          active=0)
         for lbl in self._noise_radio.labels:
             lbl.set_fontsize(8)
         self._noise_radio.on_clicked(self._on_noise_target)
+
+        # Set Algo Params: standalone, to the right of the Noise-target radio.
+        ax_prm = self.fig.add_axes([0.182, 0.325, 0.081, 0.048])
+        self._btn_params = Button(ax_prm, "Set Algo Params")
+        self._btn_params.on_clicked(self._on_set_params)
+
+        for btn in (self._btn_load, self._btn_save, self._btn_solve,
+                    self._btn_params, self._btn_noise_up,
+                    self._btn_noise_down):
+            btn.label.set_fontsize(8)
+        self._btn_solve.label.set_fontweight("bold")   # emphasize Solve
 
         self._status = self.fig.text(
             0.015, 0.283, self._status_text(), fontsize=7, va="top",
@@ -808,23 +830,40 @@ class AircraftViewer:
         # Scenario (multi-frame) controls, lower-left corner.
         self.fig.text(0.015, 0.252, "Scenario (multi-frame)", fontsize=9,
                       fontweight="bold")
-        ax_lsc = self.fig.add_axes([0.015, 0.205, 0.11, 0.045])
+        ax_lsc = self.fig.add_axes([0.015, 0.205, 0.095, 0.045])
         self._btn_load_scn = Button(ax_lsc, "Load Scenario")
         self._btn_load_scn.on_clicked(self._on_load_scenario)
-        ax_sall = self.fig.add_axes([0.13, 0.205, 0.075, 0.045])
+        ax_solall = self.fig.add_axes([0.113, 0.205, 0.070, 0.045])
+        self._btn_solve_all = Button(ax_solall, "Solve All")
+        self._btn_solve_all.on_clicked(self._on_solve_all)
+        ax_sall = self.fig.add_axes([0.186, 0.205, 0.070, 0.045])
         self._btn_save_all = Button(ax_sall, "Save All")
         self._btn_save_all.on_clicked(self._on_save_all)
-        ax_prev = self.fig.add_axes([0.015, 0.15, 0.072, 0.045])
+        ax_jprev = self.fig.add_axes([0.015, 0.15, 0.040, 0.045])
+        self._btn_jump_prev = Button(ax_jprev, "<<")
+        self._btn_jump_prev.on_clicked(
+            lambda _e: self._on_frame_step(-SCENARIO_JUMP))
+        ax_prev = self.fig.add_axes([0.058, 0.15, 0.048, 0.045])
         self._btn_prev = Button(ax_prev, "Prev")
         self._btn_prev.on_clicked(lambda _e: self._on_frame_step(-1))
-        ax_next = self.fig.add_axes([0.095, 0.15, 0.072, 0.045])
+        ax_next = self.fig.add_axes([0.109, 0.15, 0.048, 0.045])
         self._btn_next = Button(ax_next, "Next")
         self._btn_next.on_clicked(lambda _e: self._on_frame_step(1))
-        for btn in (self._btn_load_scn, self._btn_save_all,
-                    self._btn_prev, self._btn_next):
+        ax_jnext = self.fig.add_axes([0.160, 0.15, 0.040, 0.045])
+        self._btn_jump_next = Button(ax_jnext, ">>")
+        self._btn_jump_next.on_clicked(
+            lambda _e: self._on_frame_step(SCENARIO_JUMP))
+        ax_play = self.fig.add_axes([0.203, 0.15, 0.060, 0.045])
+        self._btn_play = Button(ax_play, "Play")
+        self._btn_play.on_clicked(lambda _e: self._on_play_toggle())
+        for btn in (self._btn_load_scn, self._btn_solve_all,
+                    self._btn_save_all, self._btn_jump_prev, self._btn_prev,
+                    self._btn_next, self._btn_jump_next, self._btn_play):
             btn.label.set_fontsize(8)
+        self._btn_solve_all.label.set_fontweight("bold")   # emphasize Solve
+        self._set_save_all_enabled(False)   # until a full Solve All exists
         self._frame_status = self.fig.text(
-            0.175, 0.165, "frame –/–", fontsize=9, family="monospace")
+            0.015, 0.115, "frame –/–", fontsize=9, family="monospace")
 
         # Dropdown created last so its expanded list axes is on top of every
         # other widget in z-order. The rect positions the header at the top of
@@ -862,7 +901,10 @@ class AircraftViewer:
         path = self._ask_open()
         if not path:
             return
+        if self._playing:
+            self._stop_play()
         self._scenario = None           # a single-file load leaves scenario mode
+        self._set_save_all_enabled(False)
         self._install_doc(aio.load_json(path), path)
 
     def _install_doc(self, doc, path_label, silent_gt2d=False):
@@ -890,35 +932,302 @@ class AircraftViewer:
 
     # ----------------------------------------------- multi-frame scenarios #
     def _on_load_scenario(self, _event):
+        if self._playing:
+            self._stop_play()
         folder = self._ask_folder()
         if not folder:
             return
         try:
-            self._scenario = load_scenario(folder)
+            scn = load_scenario(folder)
         except Exception as exc:  # pragma: no cover - surfaced in the GUI
             self._status.set_text(f"scenario load failed: {exc}")
             self.fig.canvas.draw_idle()
             return
+        # Build a persistent document per frame: GT from the JSONs plus a
+        # Noisy_GT sampled from the current noise sigmas. Computed stays null
+        # until Solve (this frame) or Solve All (every frame). Keeping the docs
+        # means navigation/Play replays stored GT+Noisy+Computed per frame.
+        scn["label"] = os.path.join(scn["folder"], scn["prefix"].rstrip("_"))
+        docs = []
+        for i in range(scn["n"]):
+            d = scenario_doc(scn, i)
+            for target in NOISE_PARAMS:
+                self._sample_noisy_doc(d, target, self.noise_sigma[target],
+                                       frame=i)
+            docs.append(d)
+        scn["docs"] = docs
+        self._scenario = scn
         self._frame_idx = 0
+        self.algo_params = self._startup_algo_params()
+        self.doc = docs[0]
+        self._set_save_all_enabled(False)   # no solutions yet
+        self._init_visibility()         # reset checkboxes once, on load
         self._apply_scenario_frame()
 
     def _apply_scenario_frame(self):
-        """Install the current scenario frame as the live document."""
+        """Show the current frame's stored document (GT+Noisy+Computed).
+
+        Unlike a fresh load this keeps the checkbox selections and the per-frame
+        Computed/Noisy data, so stepping/Play animates the stored solutions.
+        """
         scn = self._scenario
-        doc = scenario_doc(scn, self._frame_idx)
-        label = os.path.join(scn["folder"], scn["prefix"].rstrip("_"))
-        self._install_doc(doc, label, silent_gt2d=True)
+        self.doc = scn["docs"][self._frame_idx]
+        self.path = scn["label"]
+        self._undo_stack = []
+        # The aircraft translates between frames (esp. in the metre-scale "3D
+        # results" view), so re-fit the 3D axis limits to this frame while
+        # keeping the viewing angle; otherwise it drifts out of the kept frame.
+        self._refit_3d = True
+        self._refresh_corrected_velocity()
+        self._sync_visibility()         # drop only selections now null
+        if self.view == "edit":         # re-anchor the edit scene to this frame
+            self._edit_anchor = self._scheme_anchor()
+        self._status.set_text(self._status_text())
+        self._update_frame_status()
+        self._grid.draw()
+        self.render()
+        self.fig.canvas.draw_idle()
 
     def _on_frame_step(self, delta):
-        """Prev/Next: step the current frame, wrapping around the ends."""
+        """Prev/Next/jump: step the current frame, wrapping around the ends."""
         if self._scenario is None:
             return
         self._frame_idx = (self._frame_idx + delta) % self._scenario["n"]
         self._apply_scenario_frame()
 
+    def _on_solve_all(self, _event):
+        """Solve every scenario frame with the current algorithm parameters.
+
+        The per-frame Computed solutions are stored in each frame's document,
+        so navigation/Play replay them. Progress is shown in the status line and
+        the canvas is flushed in chunks so the long (~seconds) loop stays
+        responsive instead of freezing silently.
+        """
+        if self._scenario is None:
+            self._show_info("Solve All", "Load a scenario first.")
+            return
+        if self._playing:
+            self._stop_play()
+        docs = self._scenario["docs"]
+        n = len(docs)
+        step = max(1, n // 40)          # repaint ~40 times (redraw cost adds up)
+        ok = fail = 0
+        for i, d in enumerate(docs):
+            try:
+                algo.solve_document(d, params=self.algo_params)
+                ok += 1
+            except Exception:           # a bad frame must not abort the batch
+                fail += 1
+            if i % step == 0 or i == n - 1:
+                self._status.set_text(
+                    f"Solving all… {i + 1}/{n}"
+                    + (f"  ({fail} failed)" if fail else ""))
+                self.fig.canvas.draw_idle()
+                self.fig.canvas.flush_events()
+        self._last_solve_source = \
+            "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
+        self._sync_visibility()
+        # Save All is only allowed once EVERY frame has a solution.
+        self._set_save_all_enabled(fail == 0 and n > 0)
+        self._status.set_text(
+            self._status_text()
+            + f"  [solved all: {ok}/{n}"
+            + (f", {fail} failed" if fail else "")
+            + f"; {self._params_text()}]")
+        self._grid.draw()
+        self.render()
+        self.fig.canvas.draw_idle()
+
+    def _on_play_toggle(self):
+        """Play/Pause: auto-advance frames until the end, then stop."""
+        if self._scenario is None:
+            return
+        if self._playing:
+            self._stop_play()
+            return
+        # Starting at the last frame replays from the beginning.
+        if self._frame_idx >= self._scenario["n"] - 1:
+            self._frame_idx = 0
+            self._apply_scenario_frame()
+        self._playing = True
+        self._btn_play.label.set_text("Pause")
+        if self._play_timer is None:
+            self._play_timer = self.fig.canvas.new_timer(interval=120)
+            self._play_timer.add_callback(self._play_tick)
+        self._play_timer.start()
+        self.fig.canvas.draw_idle()
+
+    def _play_step(self):
+        """Frames advanced per Play tick: span the scenario in <=500 ticks.
+
+        step = ceil(n / PLAY_MAX_STEPS), at least 1 (e.g. 5000 frames -> 10,
+        anything under 500 frames -> 1).
+        """
+        n = self._scenario["n"]
+        return max(1, -(-n // PLAY_MAX_STEPS))
+
+    def _play_tick(self):
+        """Timer callback: advance one step, stopping at the scenario end."""
+        if self._scenario is None or not self._playing:
+            self._stop_play()
+            return
+        n = self._scenario["n"]
+        if self._frame_idx >= n - 1:
+            self._stop_play()           # reached the end
+            return
+        self._frame_idx = min(self._frame_idx + self._play_step(), n - 1)
+        self._apply_scenario_frame()
+
+    def _stop_play(self):
+        self._playing = False
+        if self._play_timer is not None:
+            self._play_timer.stop()
+        self._btn_play.label.set_text("Play")
+        self.fig.canvas.draw_idle()
+
+    def _set_save_all_enabled(self, enabled):
+        """Enable/disable (and grey) the Save All button.
+
+        Save All exports computed solutions, so it is only usable once every
+        frame is solved; it is disabled again whenever the solutions go stale
+        (noise re-sampled, algo params changed, a new scenario loaded).
+        """
+        self._save_all_enabled = bool(enabled)
+        btn = getattr(self, "_btn_save_all", None)
+        if btn is None:
+            return
+        face = "0.85" if enabled else "#ececec"
+        btn.color = face
+        btn.hovercolor = "0.95" if enabled else "#ececec"
+        btn.ax.set_facecolor(face)
+        btn.label.set_color("black" if enabled else "#b0b0b0")
+        if self.fig is not None:
+            self.fig.canvas.draw_idle()
+
     def _on_save_all(self, _event):
-        self._show_info("Save All", "Saving a solution for every scenario "
-                        "frame is not implemented yet.")
+        """Save one JSON combining all scenario inputs + noisy + computed data.
+
+        Enabled only after a clean Solve All, so every frame's Computed solution
+        exists. Computed 3D / velocity / YPR are written back in the dataset's
+        original (Y-up) camera frame to match the input files.
+        """
+        if not getattr(self, "_save_all_enabled", False) \
+                or self._scenario is None:
+            self._show_info("Save All", "Solve All for every frame first "
+                            "(Save All stays disabled until a full solution "
+                            "exists).")
+            return
+        scn = self._scenario
+        default = f"{scn['prefix'].rstrip('_')}_scenario_reconstruct.json"
+        path = self._ask_save_path(scn["folder"], default)
+        if not path:
+            return
+        try:
+            out = self._build_scenario_output()
+            aio.save_json(path, out)
+            self._status.set_text(
+                f"saved scenario: {os.path.relpath(path, _ROOT)} "
+                f"({scn['n']} frames)")
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"save all failed: {exc}")
+        self.fig.canvas.draw_idle()
+
+    def _computed_ypr_dataset(self, doc):
+        """Computed yaw/pitch/roll (deg) in the dataset Y-up frame, or None.
+
+        The stored Computed keypoints are in the viewer's Y-down frame; flip Y
+        back and reuse the solver's pose metric so the angles match the dataset
+        convention.
+        """
+        c3 = doc["Coordinates_3D"]
+        pts = {}
+        for k in aio.KEYPOINTS_3D:
+            e = c3[k].get("Computed")
+            if e is None:
+                return None
+            pts[k] = aio.vec3([e["X"], -e["Y"], e["Z"]])
+        tmp = {"Coordinates_3D": {k: {"Computed": pts[k]} for k in pts}}
+        st = algo.aircraft_stats(tmp, "Computed")
+        return None if st is None or "ypr" not in st else \
+            [float(a) for a in st["ypr"]]
+
+    def _build_scenario_output(self):
+        """Assemble the combined inputs+noisy+computed document (dataset frame)."""
+        scn = self._scenario
+        docs = scn["docs"]
+
+        noisy_camera_view, noisy_metadata = [], []
+        computed_coord, computed_ypr, computed_camera_view = [], [], []
+        for i, d in enumerate(docs):
+            c2, c3 = d["Coordinates_2D"], d["Coordinates_3D"]
+            fx, fy, cx, cy = aio.camera_intrinsics(d["Camera_parameters"])
+            ncv, cc, ccv = {"id": i}, {"id": i}, {"id": i}
+            for src, (k3, k2) in SCENARIO_KP.items():
+                e2 = c2[k2].get("Noisy_GT")
+                ncv[src] = None if e2 is None else [e2["u"], e2["v"]]
+                e3 = c3[k3].get("Computed")
+                # Computed 3D back in the dataset Y-up frame.
+                cc[src] = None if e3 is None else [e3["X"], -e3["Y"], e3["Z"]]
+                # Reproject the computed 3D to pixels (dataset pixel convention).
+                if e3 is None:
+                    ccv[src] = None
+                else:
+                    px = aio.project_pixel(
+                        np.array([e3["X"], e3["Y"], e3["Z"]]), fx, fy, cx, cy)
+                    ccv[src] = [float(px[0]), float(px[1])]
+            noisy_camera_view.append(ncv)
+            computed_coord.append(cc)
+            computed_camera_view.append(ccv)
+
+            ev = d["Velocity_vector_3D"].get("Noisy_GT")
+            rr = d["Range_meters"].get("Noisy_GT")
+            noisy_metadata.append({
+                "id": i,
+                "velocity": None if ev is None else
+                [ev["V_x"], -ev["V_y"], ev["V_z"]],   # back to dataset frame
+                "range": None if rr is None else float(rr)})
+
+            ypr = self._computed_ypr_dataset(d)
+            computed_ypr.append({
+                "id": i,
+                "yaw": None if ypr is None else ypr[0],
+                "pitch": None if ypr is None else ypr[1],
+                "roll": None if ypr is None else ypr[2]})
+
+        return {
+            "camera": scn["camera"],
+            "camera_view": scn["views"],
+            "coords_wrt_camera": scn["coords"],
+            "metadata": scn["meta"],
+            "algorithm_params": dict(self.algo_params),
+            "noise_params": {
+                "seed": self._noise_seed,
+                "sigma_2D_px": self.noise_sigma["2D"],
+                "sigma_velocity_deg": self.noise_sigma["Velocity"],
+                "sigma_range_m": self.noise_sigma["Range"]},
+            "noisy_camera_view": noisy_camera_view,
+            "noisy_metadata": noisy_metadata,
+            "computed_coord_wrt_camera": computed_coord,
+            "computed_ypr_deg_wrt_camera": computed_ypr,
+            "computed_camera_view": computed_camera_view,
+        }
+
+    @staticmethod
+    def _ask_save_path(initialdir, initialfile):
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+            root = tk.Tk()
+            root.withdraw()
+            path = filedialog.asksaveasfilename(
+                title="Save scenario reconstruction JSON",
+                initialdir=initialdir, initialfile=initialfile,
+                defaultextension=".json",
+                filetypes=[("JSON", "*.json"), ("All files", "*.*")])
+            root.destroy()
+            return path
+        except Exception:
+            return None
 
     def _update_frame_status(self):
         if self._scenario is None:
@@ -961,6 +1270,8 @@ class AircraftViewer:
         if params is None:          # cancelled (or Tk unavailable)
             return
         self.algo_params = algo.algo_params(override=params)
+        # New params make any stored all-frames solution stale.
+        self._set_save_all_enabled(False)
         # Persist with the document so Save JSON exports the parameters even
         # before a solve (a solve rewrites the block anyway).
         self.doc["Algorithm_parameters"] = dict(self.algo_params)
@@ -1070,8 +1381,67 @@ class AircraftViewer:
             + f"  [noise {label} σ={self.noise_sigma[label]:.3g}{p['unit']}]")
         self.fig.canvas.draw_idle()
 
+    def _noise_rng(self, target, s, frame):
+        """Deterministic RNG for one (frame, target, sigma) noise sample.
+
+        Seeding from these inputs makes the Noisy_GT reproducible: the same
+        noise level on the same frame/component yields the same values every
+        time (across Up/Down presses that return to the level, and across runs).
+        Sigma is quantized to 1e-6 (levels differ by a factor 1.5, so this never
+        collides) to be robust to float round-trips.
+        """
+        target_idx = list(NOISE_PARAMS).index(target)
+        ss = np.random.SeedSequence(
+            [self._noise_seed, int(frame), target_idx, int(round(s * 1e6))])
+        return np.random.default_rng(ss)
+
+    def _sample_noisy_doc(self, doc, target, s, frame=0):
+        """Re-sample one ``target``'s Noisy_GT = GT + N(0, s) on ``doc``.
+
+        Reads GT straight from ``doc`` so it works on any frame's stored
+        document, not only the live one. ``frame`` seeds the deterministic RNG
+        (see _noise_rng), so each frame gets its own reproducible noise.
+        """
+        rng = self._noise_rng(target, s, frame)
+        if target == "2D":
+            for el in KEYPOINTS:
+                e = doc["Coordinates_2D"][ELEMENT_2D[el]]["GT"]
+                if e is None:
+                    continue    # cannot re-derive noise without a GT reference
+                gt = np.array([e["u"], e["v"]])
+                doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"] = \
+                    aio.vec2(gt + rng.normal(0.0, s, size=2))
+        elif target == "Velocity":
+            e = doc["Velocity_vector_3D"]["GT"]
+            if e is not None:
+                V = np.array([e["V_x"], e["V_y"], e["V_z"]])
+                mag = np.linalg.norm(V)
+                noisy = V
+                if mag > 1e-12 and s > 0:
+                    u = V / mag
+                    # Rotate the GT direction by N(0, s deg) about a random axis
+                    # perpendicular to it (an isotropic, magnitude-independent
+                    # direction error); the magnitude is kept, like GT.
+                    r = rng.normal(0.0, 1.0, size=3)
+                    axis = np.cross(u, r)
+                    na = np.linalg.norm(axis)
+                    if na > 1e-12:
+                        angle = np.deg2rad(rng.normal(0.0, s))
+                        u = _rotation_about(axis / na, angle) @ u
+                    noisy = u * mag
+                doc["Velocity_vector_3D"]["Noisy_GT"] = aio.vel(noisy)
+        else:                   # "Range"
+            D = doc["Range_meters"]["GT"]
+            if D is not None:
+                noisy = max(1.0, D + rng.normal(0.0, s))
+                doc["Range_meters"]["Noisy_GT"] = aio.scalar(noisy)
+
     def _on_noise(self, up):
-        """Noise Up/Down: adjust the selected sigma and re-sample Noisy_GT."""
+        """Noise Up/Down: adjust the selected sigma and re-sample Noisy_GT.
+
+        In scenario mode the re-sample applies to EVERY frame's stored document
+        (the noise level is a scenario-wide setting), not just the live frame.
+        """
         target = self.noise_target
         p = NOISE_PARAMS[target]
         s = self.noise_sigma[target]
@@ -1083,30 +1453,16 @@ class AircraftViewer:
                 s = 0.0
         self.noise_sigma[target] = s
 
-        if target == "2D":
-            for el in KEYPOINTS:
-                gt = self.point2d(el, "GT")
-                if gt is None:
-                    continue    # cannot re-derive noise without a GT reference
-                noisy = gt + self._rng.normal(0.0, s, size=2)
-                self.doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"] = \
-                    aio.vec2(noisy)
-        elif target == "Velocity":
-            V = self.velocity("GT")
-            if V is not None:
-                noisy = V + self._rng.normal(0.0, s, size=3)
-                n = np.linalg.norm(noisy)
-                if n > 1e-12:   # keep the direction unit-length, like GT
-                    noisy = noisy / n * np.linalg.norm(V)
-                self.doc["Velocity_vector_3D"]["Noisy_GT"] = aio.vel(noisy)
-        else:                   # "Range"
-            D = self.doc["Range_meters"]["GT"]
-            if D is not None:
-                noisy = max(1.0, D + self._rng.normal(0.0, s))
-                self.doc["Range_meters"]["Noisy_GT"] = aio.scalar(noisy)
+        docs = self._scenario["docs"] if self._scenario else [self.doc]
+        for i, d in enumerate(docs):
+            self._sample_noisy_doc(d, target, s, frame=i)
+        # Re-sampling the inputs invalidates any existing solutions.
+        self._set_save_all_enabled(False)
 
-        self._status.set_text(self._status_text()
-                              + f"  [noise {target} σ={s:.3g}{p['unit']}]")
+        scope = " (all frames)" if self._scenario else ""
+        self._status.set_text(
+            self._status_text()
+            + f"  [noise {target} σ={s:.3g}{p['unit']}{scope}]")
         self._grid.draw()       # Noisy_GT cells may have become enabled
         self.render()
         self.fig.canvas.draw_idle()
@@ -1411,26 +1767,50 @@ class AircraftViewer:
         return None
 
     def _draw_velocity_arrow(self):
-        # One arrow per checked variant (non-GT fainter), anchored at the body
-        # midpoint (GT's for Noisy_GT, which has no 3D keypoints) so every
-        # checked velocity -- including Noisy and the live corrected Computed --
-        # shows its 2D direction.
+        """Velocity DIRECTION as a fixed-length arrow in the upper-left corner.
+
+        The true projected velocity vector is enormous at this range/narrow FOV
+        (its tip lands thousands of pixels off the image) and overlaps the body
+        arrow, so it was effectively invisible. Only the direction is
+        meaningful, so each checked variant is drawn as a constant-length arrow
+        (1/10 of the larger image axis) from a common corner anchor -- GT solid,
+        Noisy_GT fainter, Computed dotted -- which also makes the GT-vs-noisy
+        direction error easy to compare.
+        """
+        cam = self.doc["Camera_parameters"]
+        W, H = cam["W_pixels"], cam["H_pixels"]
+        fx, fy, cx, cy = aio.camera_intrinsics(cam)
+        L = 0.1 * max(W, H)                        # fixed arrow length (px)
+        origin = np.array([0.12 * W, 0.12 * H])    # upper-left (v points down)
+        drawn = False
         for v in self._visible_velocity_variants():
             Vel = self.velocity(v)
             mid = self._velocity_anchor_3d(v)
-            if mid is None or Vel is None:
+            if Vel is None or mid is None:
                 continue
+            X, Y, Z = mid
+            if Z <= 1e-9:
+                continue
+            u = Vel / np.linalg.norm(Vel)
+            # Image-plane direction of the 3D velocity at the anchor: the
+            # derivative of the pinhole projection along the velocity.
+            d = np.array([fx * (u[0] / Z - X * u[2] / Z**2),
+                          fy * (u[1] / Z - Y * u[2] / Z**2)])
+            n = np.linalg.norm(d)
+            if n < 1e-12:                          # velocity along optical axis
+                continue
+            d = d / n * L
             alpha = 1.0 if v == "GT" else 0.65
-            tip = mid + Vel / np.linalg.norm(Vel) * 300.0   # 300 m along V
-            fx, fy, cx, cy = aio.camera_intrinsics(self.doc["Camera_parameters"])
-            a = aio.project_pixel(mid, fx, fy, cx, cy)
-            b = aio.project_pixel(tip, fx, fy, cx, cy)
-            # Computed = the 2D-corrected velocity: same colour, dotted.
-            ls = ":" if v == "Computed" else "-"
-            self.ax.annotate("", xy=tuple(b), xytext=tuple(a),
+            ls = ":" if v == "Computed" else "-"   # Computed = 2D-corrected
+            self.ax.annotate("", xy=tuple(origin + d), xytext=tuple(origin),
                              arrowprops=dict(arrowstyle="-|>", color=VEL_ARROW,
                                              lw=2.0, alpha=alpha, linestyle=ls),
-                             zorder=2)
+                             zorder=4)
+            drawn = True
+        if drawn:
+            self.ax.text(origin[0], origin[1] - 0.04 * H, "V", color=VEL_ARROW,
+                         fontsize=9, fontweight="bold", ha="center",
+                         va="bottom", zorder=4)
 
     # ------------------------------------------------- pinhole scheme (b) #
     def _scheme_ref_variant(self):
@@ -1807,8 +2187,12 @@ class AircraftViewer:
         ax = self.ax3d
         keep = None
         if self._scene3d_drawn and self._scene3d_kind == "scheme":
-            keep = (ax.elev, ax.azim, ax.roll, ax.get_xlim(), ax.get_ylim(),
-                    ax.get_zlim())
+            if self._refit_3d:          # keep the angle, re-fit limits
+                keep = (ax.elev, ax.azim, ax.roll, None, None, None)
+            else:
+                keep = (ax.elev, ax.azim, ax.roll, ax.get_xlim(),
+                        ax.get_ylim(), ax.get_zlim())
+        self._refit_3d = False
         self._scene3d_kind = "scheme"
         ax.clear()
         ax.set_proj_type("ortho")      # parallel projection, like view (b)
@@ -1990,7 +2374,12 @@ class AircraftViewer:
                         "xlim": xlim, "ylim": ylim, "zlim": zlim}
         if keep is not None:
             ax.view_init(elev=keep[0], azim=keep[1], roll=keep[2])
-            ax.set_xlim(keep[3]); ax.set_ylim(keep[4]); ax.set_zlim(keep[5])
+            # keep[3] is None when only the angle is kept (re-fit the limits to
+            # the freshly computed framing -- used when a scenario frame moves).
+            if keep[3] is None:
+                ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_zlim(zlim)
+            else:
+                ax.set_xlim(keep[3]); ax.set_ylim(keep[4]); ax.set_zlim(keep[5])
         else:
             ax.view_init(**VIEW3D_HOME)
             ax.set_xlim(xlim); ax.set_ylim(ylim); ax.set_zlim(zlim)
@@ -2047,8 +2436,12 @@ class AircraftViewer:
         ax = self.ax3d
         keep = None
         if self._scene3d_drawn and self._scene3d_kind == "results":
-            keep = (ax.elev, ax.azim, ax.roll, ax.get_xlim(), ax.get_ylim(),
-                    ax.get_zlim())
+            if self._refit_3d:          # keep the angle, re-fit limits
+                keep = (ax.elev, ax.azim, ax.roll, None, None, None)
+            else:
+                keep = (ax.elev, ax.azim, ax.roll, ax.get_xlim(),
+                        ax.get_ylim(), ax.get_zlim())
+        self._refit_3d = False
         self._scene3d_kind = "results"
         ax.clear()
         ax.set_proj_type("ortho")
