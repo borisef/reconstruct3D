@@ -256,6 +256,27 @@ def reprojection_errors_px(doc, source):
     return errs
 
 
+def pixel_errors_2d(doc, variant, reference="GT"):
+    """{p1_tail: |err|, ..., "mean": m} in px: variant's 2D pixels vs
+    reference's stored 2D pixels, or None without data.
+
+    Unlike reprojection_errors_px (which reprojects Computed 3D points), this
+    compares two variants' measured pixels directly -- used to show the noisy
+    input's own error against GT alongside the reconstruction's.
+    """
+    errs = {}
+    for el2d in aio.KEYPOINTS_2D:
+        a = doc["Coordinates_2D"][el2d][variant]
+        b = doc["Coordinates_2D"][el2d][reference]
+        if a is None or b is None:
+            continue
+        errs[el2d] = float(np.linalg.norm([a["u"] - b["u"], a["v"] - b["v"]]))
+    if not errs:
+        return None
+    errs["mean"] = float(np.mean(list(errs.values())))
+    return errs
+
+
 def keypoint_errors_3d(doc):
     """{P1_tail: |GT-Computed|, ..., "mean": m} in metres, or None without data.
 
@@ -274,6 +295,54 @@ def keypoint_errors_3d(doc):
         return None
     errs["mean"] = float(np.mean(list(errs.values())))
     return errs
+
+
+def _unit(v):
+    """v / |v|, or None for a (near-)zero vector."""
+    n = float(np.linalg.norm(v))
+    return None if n < 1e-9 else v / n
+
+
+def orientation_errors_deg(doc):
+    """{"body_angle": a, "roll": r} in degrees, GT vs Computed pose, or None.
+
+    Geometric decomposition of the attitude error (all four 3D keypoints needed
+    in both variants), using the body frame Y = tail->nose, X = left->right wing:
+
+    * body_angle -- the angle between the GT and Computed body axes (the
+      combined yaw+pitch pointing error; independent of roll).
+    * roll -- the residual twist of the wing axis about the body axis, measured
+      in the plane perpendicular to the GT body axis (magnitude, degrees).
+    """
+    c3d = doc["Coordinates_3D"]
+
+    def pts(variant):
+        P = [_xyz(c3d[k].get(variant)) for k in aio.KEYPOINTS_3D]
+        return None if any(p is None for p in P) else P
+
+    g, c = pts("GT"), pts("Computed")
+    if g is None or c is None:
+        return None
+    yg, yc = _unit(g[1] - g[0]), _unit(c[1] - c[0])        # tail -> nose
+    if yg is None or yc is None:
+        return None
+    body_angle = float(np.degrees(np.arccos(np.clip(yg @ yc, -1.0, 1.0))))
+
+    # Roll: project both wing axes onto the plane perpendicular to the GT body
+    # axis, then take the signed angle between them about that axis.
+    def proj(w):
+        if w is None:
+            return None
+        return _unit(w - (w @ yg) * yg)
+
+    xg, xc = proj(_unit(g[3] - g[2])), proj(_unit(c[3] - c[2]))
+    if xg is None or xc is None:
+        roll = 0.0
+    else:
+        cr = float(np.clip(xg @ xc, -1.0, 1.0))
+        sr = float(np.cross(xg, xc) @ yg)
+        roll = abs(float(np.degrees(np.arctan2(sr, cr))))
+    return {"body_angle": body_angle, "roll": roll}
 
 
 def _stats_json(s):
@@ -296,7 +365,12 @@ def results_block(doc, source):
     err3d = keypoint_errors_3d(doc)
     return {
         "source": source,
-        "errors_2D_px": reprojection_errors_px(doc, source),
+        "errors_2D_px": {
+            "reference": "GT",
+            "computed": reprojection_errors_px(doc, "GT"),
+            "noisy": pixel_errors_2d(doc, "Noisy_GT", "GT")
+                     if source == "Noisy_GT" else None,
+        },
         "errors_3D_m": err3d,
         "mean_error_3D_m": None if err3d is None else err3d["mean"],
         "table_3D": {v: _stats_json(aircraft_stats(doc, v))

@@ -217,7 +217,14 @@ def test_solve_writes_params_and_results_blocks(viewer):
     res = viewer.doc["Results"]
     assert set(res) == {"source", "errors_2D_px", "errors_3D_m",
                         "mean_error_3D_m", "table_3D"}
-    assert res["errors_2D_px"]["mean"] == pytest.approx(0.0, abs=1e-6)
+    # Default solve runs on Noisy_GT: both columns referenced to GT, and for
+    # the per-ray head/tail solution the reprojection sits on the noisy pixel,
+    # so computed-vs-GT coincides with noisy-vs-GT.
+    e2d = res["errors_2D_px"]
+    assert e2d["reference"] == "GT"
+    assert e2d["noisy"] is not None
+    assert e2d["computed"]["mean"] == pytest.approx(e2d["noisy"]["mean"],
+                                                    abs=0.01)
 
 def test_solve_status_mentions_params(viewer):
     viewer._solve()
@@ -255,7 +262,8 @@ def test_viewer_error_table_matches_saved_results(viewer):
     viewer.algo_params = dict(viewer.algo_params, input_noisy=True)
     viewer._solve()
     txt = viewer._results2d_error_text()
-    saved = viewer.doc["Results"]["errors_2D_px"]
+    saved = viewer.doc["Results"]["errors_2D_px"]   # nested, referenced to GT
     mean_line = [l for l in txt.splitlines() if "mean" in l][0]
-    assert float(mean_line.split()[-1]) == pytest.approx(saved["mean"],
-                                                         abs=0.01)
+    noisy_val, comp_val = (float(t) for t in mean_line.split()[1:])
+    assert comp_val == pytest.approx(saved["computed"]["mean"], abs=0.01)
+    assert noisy_val == pytest.approx(saved["noisy"]["mean"], abs=0.01)

@@ -64,10 +64,17 @@ def test_error_text_vs_gt_after_gt_solve(viewer):
     for el2d in ["p1_tail", "p2_nose", "p3_left_wing", "p4_right_wing"]:
         assert el2d in txt
 
-def test_error_text_vs_noisy_after_noisy_solve(viewer):
+def test_error_text_vs_gt_after_noisy_solve(viewer):
+    # A Noisy_GT solve shows both the noisy input error and the computed
+    # error, both referenced to GT (never Computed-vs-Noisy_GT).
     _solve(viewer, noisy=True)
     txt = viewer._results2d_error_text()
-    assert "vs N_GT" in txt
+    assert "vs GT" in txt
+    assert "noisy" in txt and "comp" in txt
+    # p1_tail row carries two numeric columns (noisy, computed).
+    row = [l for l in txt.splitlines() if "p1_tail" in l][0]
+    vals = [float(tok) for tok in row.split()[1:]]
+    assert len(vals) == 2
 
 def test_error_small_for_gt_solve(viewer):
     # Solutions lie on the source rays: reprojection error vs GT is tiny.
@@ -76,17 +83,43 @@ def test_error_small_for_gt_solve(viewer):
     mean_line = [l for l in txt.splitlines() if "mean" in l][0]
     assert float(mean_line.split()[-1]) < 0.1
 
-def test_error_grows_when_noise_added_after_solve(viewer):
-    # Noise pressed after the solve moves the reference pixels, so the
-    # reprojection error vs Noisy_GT becomes clearly nonzero.
+def test_noisy_column_matches_pixel_errors_2d(viewer):
+    # After a Noisy_GT solve, the box's noisy column is the raw Noisy_GT-vs-GT
+    # pixel error (the number the user compares against the computed column).
+    import main as algo
     viewer._rng = np.random.default_rng(7)
     _solve(viewer, noisy=True)
     viewer._on_noise_target("2D")
     for _ in range(6):
         viewer._on_noise(up=True)
+    err_n = algo.pixel_errors_2d(viewer.doc, "Noisy_GT", "GT")
     txt = viewer._results2d_error_text()
     mean_line = [l for l in txt.splitlines() if "mean" in l][0]
-    assert float(mean_line.split()[-1]) > 0.5
+    noisy_val = float(mean_line.split()[1])      # noisy column, then comp
+    assert noisy_val == pytest.approx(err_n["mean"], abs=0.01)
+    assert err_n["mean"] > 0.5                    # noise actually moved pixels
+
+# ── pixel_errors_2d (2D-vs-2D helper) ──────────────────────────────────────────
+
+def test_pixel_errors_2d_zero_vs_self(viewer):
+    import main as algo
+    errs = algo.pixel_errors_2d(viewer.doc, "GT", "GT")
+    assert errs["mean"] == pytest.approx(0.0)
+    for v in errs.values():
+        assert v == pytest.approx(0.0)
+
+def test_pixel_errors_2d_known_offset(viewer):
+    import main as algo
+    doc = viewer.doc
+    # Shift every Noisy_GT pixel by (3, 4) from GT -> |err| == 5 everywhere.
+    for el2d in ["p1_tail", "p2_nose", "p3_left_wing", "p4_right_wing"]:
+        g = doc["Coordinates_2D"][el2d]["GT"]
+        doc["Coordinates_2D"][el2d]["Noisy_GT"] = {"u": g["u"] + 3,
+                                                   "v": g["v"] + 4}
+    errs = algo.pixel_errors_2d(doc, "Noisy_GT", "GT")
+    assert errs["p1_tail"] == pytest.approx(5.0)
+    assert errs["mean"] == pytest.approx(5.0)
+
 
 # ── solve-source tracking ─────────────────────────────────────────────────────
 

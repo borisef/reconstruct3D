@@ -131,10 +131,10 @@ VEL_ARROW = "green"     # velocity direction
 FIN_FRACTION = 0.20
 
 VIEW_OPTIONS = ["2D", "Pinhole (scheme)", "3D interactive", "3D results",
-                "2D results", "Change GT"]
+                "2D results", "Scenario results", "Change GT"]
 VIEW_KEY = {"2D": "2D", "Pinhole (scheme)": "pinhole", "3D interactive": "3d",
             "3D results": "results", "2D results": "results2d",
-            "Change GT": "edit"}
+            "Scenario results": "scenario_results", "Change GT": "edit"}
 
 # ----- Pinhole-scheme geometry (view b) ------------------------------------ #
 # The real configuration (narrow FOV, small aircraft, huge range) cannot be
@@ -204,6 +204,13 @@ VIEW3D_HELP = ("mouse:  L-drag rotate   M-drag pan   R-drag/scroll zoom\n"
 # tell apart.
 RESULTS_PT_ALPHA = 0.75   # computed point markers
 RESULTS_SEG_ALPHA = 0.35  # computed body/wing segments (same colours as GT)
+
+# ----- "Scenario results" error time-series -------------------------------- #
+SCN_COMPUTED = "#1f77b4"  # Computed-vs-GT line (2D + 3D reconstruction error)
+SCN_NOISY = "#ff7f0e"     # Noisy_GT-vs-GT baseline line (2D only)
+SCN_3D = "#6a3d9a"        # Computed-vs-GT 3D error line
+SCN_BODYANG = "#2ca02c"   # body-axis (yaw+pitch) attitude error line
+SCN_ROLL = "#8c564b"      # roll attitude error line
 
 # ----- "Change GT" editing view -------------------------------------------- #
 # Same 3D scene; the camera starts at preset "4" and is driven by the mouse,
@@ -546,6 +553,9 @@ class AircraftViewer:
                                     # scale, so the kept camera is per-kind
         self._refit_3d = False      # next 3D render re-fits limits (keeps angle)
         self._home3d = None
+        self._ax_sc2d = None        # scenario-results stacked axes (built lazily
+        self._ax_sc3d = None        # in build_figure)
+        self._ax_scang = None
 
     @staticmethod
     def _default_path():
@@ -745,6 +755,15 @@ class AircraftViewer:
         self.ax = self.fig.add_axes(AXES_RECT)
         self.ax3d = self.fig.add_axes(AXES_RECT, projection="3d")
         self.ax3d.set_visible(False)
+        # Scenario-results view: three stacked time-series axes (px, metres,
+        # degrees over frames) sharing the main plotting region, hidden until
+        # that view is selected.
+        x, _, w, _ = AXES_RECT
+        self._ax_sc2d = self.fig.add_axes([x, 0.67, w, 0.26])   # 2D error (px)
+        self._ax_sc3d = self.fig.add_axes([x, 0.37, w, 0.20])   # 3D error (m)
+        self._ax_scang = self.fig.add_axes([x, 0.07, w, 0.20])  # attitude (°)
+        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang):
+            a.set_visible(False)
 
         # Free the arrow keys from matplotlib's default back/forward bindings so
         # they can drive 3D panning.
@@ -1545,6 +1564,15 @@ class AircraftViewer:
 
     def render(self):
         self._refresh_corrected_velocity()
+        # The scenario-results view owns its own stacked axes; keep them hidden
+        # for every other view.
+        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang):
+            a.set_visible(False)
+        if self.view == "scenario_results":
+            self.ax.set_visible(False)
+            self.ax3d.set_visible(False)
+            self._render_scenario_results()
+            return
         if self.view in ("3d", "edit", "results"):
             self.ax.set_visible(False)
             self.ax3d.set_visible(True)
@@ -1646,21 +1674,30 @@ class AircraftViewer:
         return out
 
     def _results2d_error_text(self):
-        """Pixel |err| table: solve-source 2D vs reprojected Computed, or None.
+        """Pixel |err| vs GT table, or None (no solve this session).
 
-        The reference variant is the one that fed the last solve (GT or
-        Noisy_GT); without a solve this session there is no reference. The
-        numbers are the same table the solver writes into Results.errors_2D_px
-        (recomputed live, so later noise presses show up).
+        Always references ground truth: err_computed is the reprojected
+        Computed point against GT. When the solve ran on Noisy_GT, err_noisy
+        (the noisy input pixel vs GT) is shown alongside so you can see whether
+        the reconstruction beat its noisy input (computed < noisy). Recomputed
+        live, so later noise presses move the noisy column.
         """
         src = self._last_solve_source
         if src is None:
             return None
-        errs = algo.reprojection_errors_px(self.doc, src)
-        if errs is None:
+        err_c = algo.reprojection_errors_px(self.doc, "GT")
+        if err_c is None:
             return None
-        lines = [f"|err| (px) vs {VARIANT_SHORT[src]}"]
-        lines += [f"  {name:<14s}{e:8.2f}" for name, e in errs.items()]
+        if src == "Noisy_GT":
+            err_n = algo.pixel_errors_2d(self.doc, "Noisy_GT", "GT") or {}
+            lines = [f"|err| (px) vs GT{'noisy':>9s}{'comp':>8s}"]
+            for name in err_c:                   # keypoints + "mean"
+                n = err_n.get(name)
+                ns = f"{n:9.2f}" if n is not None else f"{'-':>9s}"
+                lines.append(f"  {name:<13s}{ns}{err_c[name]:8.2f}")
+        else:
+            lines = ["|err| (px) vs GT (computed)"]
+            lines += [f"  {name:<14s}{e:8.2f}" for name, e in err_c.items()]
         return "\n".join(lines)
 
     def _render_results_2d(self):
@@ -1751,6 +1788,101 @@ class AircraftViewer:
                     color="#aa3333")
         if self.show_legends:
             self._draw_legends()
+
+    # ------------------------------------------ Scenario results view (g) #
+    def _scenario_error_series(self):
+        """Per-frame mean errors across the loaded scenario, or None.
+
+        Returns a dict of aligned arrays over every frame carrying a Computed
+        solution: ``frames``, ``e2d_c`` / ``e2d_n`` (px, Computed-vs-GT and the
+        Noisy-vs-GT baseline), ``e3d`` (m), and the geometric attitude errors
+        ``body_angle`` / ``roll`` (deg). Reuses the main.py error helpers. None
+        when no scenario is loaded or no frame has been solved yet.
+        """
+        if self._scenario is None:
+            return None
+        cols = {k: [] for k in
+                ("frames", "e2d_c", "e2d_n", "e3d", "body_angle", "roll")}
+        for i, d in enumerate(self._scenario["docs"]):
+            ec = algo.reprojection_errors_px(d, "GT")
+            if ec is None:                       # frame not solved -> skip
+                continue
+            en = algo.pixel_errors_2d(d, "Noisy_GT", "GT")
+            e3 = algo.keypoint_errors_3d(d)
+            ang = algo.orientation_errors_deg(d)
+            cols["frames"].append(i)
+            cols["e2d_c"].append(ec["mean"])
+            cols["e2d_n"].append(en["mean"] if en else np.nan)
+            cols["e3d"].append(e3["mean"] if e3 else np.nan)
+            cols["body_angle"].append(ang["body_angle"] if ang else np.nan)
+            cols["roll"].append(ang["roll"] if ang else np.nan)
+        if not cols["frames"]:
+            return None
+        return {k: np.array(v) for k, v in cols.items()}
+
+    def _render_scenario_results(self):
+        """Error over the whole scenario: 2D (Computed-vs-GT and the Noisy-vs-GT
+        baseline, px) on top, 3D (Computed-vs-GT, m) in the middle, attitude
+        error (body-axis yaw+pitch and roll, deg) at the bottom."""
+        ax2d, ax3d, axang = self._ax_sc2d, self._ax_sc3d, self._ax_scang
+        for a in (ax2d, ax3d, axang):
+            a.clear()
+            a.set_visible(True)
+
+        s = self._scenario_error_series()
+        if s is None:
+            ax3d.set_visible(False)
+            axang.set_visible(False)
+            ax2d.set_axis_off()
+            msg = ("Load a scenario (Load Scenario)" if self._scenario is None
+                   else "Press Solve All to compute the scenario")
+            ax2d.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
+                      color="#555555", transform=ax2d.transAxes)
+            return
+
+        frames = s["frames"]
+
+        ax2d.plot(frames, s["e2d_n"], color=SCN_NOISY, lw=1.4,
+                  label="Noisy_GT → GT (baseline)")
+        ax2d.plot(frames, s["e2d_c"], color=SCN_COMPUTED, lw=1.6,
+                  label="Computed → GT")
+        ax2d.set_ylabel("2D error (px)")
+        ax2d.set_title("Scenario results — mean error per frame")
+        ax2d.grid(True, linestyle=":", alpha=0.4)
+        ax2d.legend(loc="upper right", fontsize=8)
+        ax2d.tick_params(labelbottom=False)
+
+        ax3d.plot(frames, s["e3d"], color=SCN_3D, lw=1.6,
+                  label="Computed → GT (3D)")
+        ax3d.set_ylabel("3D error (m)")
+        ax3d.grid(True, linestyle=":", alpha=0.4)
+        ax3d.legend(loc="upper right", fontsize=8)
+        ax3d.tick_params(labelbottom=False)
+
+        axang.plot(frames, s["body_angle"], color=SCN_BODYANG, lw=1.6,
+                   label="body angle (yaw+pitch)")
+        axang.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
+        axang.set_ylabel("attitude err (°)")
+        axang.set_xlabel("frame")
+        axang.grid(True, linestyle=":", alpha=0.4)
+        axang.legend(loc="upper right", fontsize=8)
+
+        # Aggregate box (NaN frames -- missing noisy/3D/attitude -- ignored).
+        n = len(frames)
+        beat = int(np.sum(s["e2d_c"] < s["e2d_n"]))   # frames computed beats noise
+        txt = "\n".join([
+            f"frames solved : {n}",
+            f"2D computed   : {np.nanmean(s['e2d_c']):6.2f} px (mean)",
+            f"2D noisy base : {np.nanmean(s['e2d_n']):6.2f} px (mean)",
+            f"3D computed   : {np.nanmean(s['e3d']):6.3f} m  (mean)",
+            f"body angle    : {np.nanmean(s['body_angle']):6.2f} °  (mean)",
+            f"roll          : {np.nanmean(s['roll']):6.2f} °  (mean)",
+            f"2D beats noise: {beat}/{n} frames",
+        ])
+        ax2d.text(0.01, 0.03, txt, transform=ax2d.transAxes, va="bottom",
+                  ha="left", fontsize=8, family="monospace", color="#222222",
+                  bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
+                            edgecolor="#888888", alpha=0.9))
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).
@@ -2430,7 +2562,15 @@ class AircraftViewer:
         # keypoints, in metres (or "-" before a solve).
         err = algo.keypoint_errors_3d(self.doc)
         mean = "-" if err is None else f"{err['mean']:.3f}"
-        return table + "\n" + "MeanErr (m)".ljust(11) + mean.rjust(wid)
+        table += "\n" + "MeanErr (m)".ljust(11) + mean.rjust(wid)
+        # Attitude error (geometric): body-axis pointing error (yaw+pitch) and
+        # roll about the body axis, both in degrees (or "-" before a solve).
+        ang = algo.orientation_errors_deg(self.doc)
+        ba = "-" if ang is None else f"{ang['body_angle']:.2f}"
+        rl = "-" if ang is None else f"{ang['roll']:.2f}"
+        table += "\n" + "BodyAngErr(°)".ljust(11) + ba.rjust(wid)
+        table += "\n" + "RollErr (°)".ljust(11) + rl.rjust(wid)
+        return table
 
     def _render_results_3d(self):
         ax = self.ax3d
