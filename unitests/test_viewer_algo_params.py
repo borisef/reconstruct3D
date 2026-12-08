@@ -58,9 +58,9 @@ def test_set_params_persisted_and_restored(tmp_path):
     v2 = AircraftViewer(INPUT, prefs_path=pref)
     v2.build_figure()
     try:
-        assert v2.algo_params == {"input_noisy": False,
-                                  "head_tail_solution": "Average",
-                                  "velocity_source": "vel_vec"}
+        assert v2.algo_params["input_noisy"] is False
+        assert v2.algo_params["head_tail_solution"] == "Average"
+        assert v2.algo_params["velocity_source"] == "vel_vec"
     finally:
         plt.close(v2.fig)
 
@@ -152,9 +152,9 @@ def test_doc_params_loaded(tmp_path, viewer):
     aio.save_json(path, doc)
     viewer._ask_open = lambda: path
     viewer._on_load(None)
-    assert viewer.algo_params == {"input_noisy": False,
-                                  "head_tail_solution": "Average",
-                                  "velocity_source": "vel_vec"}
+    assert viewer.algo_params["input_noisy"] is False
+    assert viewer.algo_params["head_tail_solution"] == "Average"
+    assert viewer.algo_params["velocity_source"] == "vel_vec"
 
 def test_set_params_updates_state_and_doc(viewer):
     viewer._ask_algo_params = lambda: {"input_noisy": False,
@@ -267,3 +267,75 @@ def test_viewer_error_table_matches_saved_results(viewer):
     noisy_val, comp_val = (float(t) for t in mean_line.split()[1:])
     assert comp_val == pytest.approx(saved["computed"]["mean"], abs=0.01)
     assert noisy_val == pytest.approx(saved["noisy"]["mean"], abs=0.01)
+
+# ── joint constrained: option, parameters, Set Weights, rejection ─────────────
+
+def test_joint_constrained_in_options():
+    from main import HEAD_TAIL_OPTIONS
+    assert "joint constrained" in HEAD_TAIL_OPTIONS
+
+def test_new_algo_params_in_defaults():
+    # Every joint-constrained knob is carried in the parameter schema.
+    for k in ("sigma_px", "sigma_V_deg", "ratio_max", "alpha_min", "alpha_max",
+              "L1_min", "L2_max", "loss", "f_scale", "p_value", "cond_max",
+              "gate_px", "gate_angle_min_deg", "gate_angle_max_deg",
+              "gate_sigma_alpha", "plausible_L_min", "plausible_L_max"):
+        assert k in DEFAULT_ALGO_PARAMS, k
+
+def test_set_weights_button_exists(viewer):
+    assert viewer._btn_weights.label.get_text() == "Set Weights"
+
+def test_solve_joint_constrained_writes_rejection(viewer):
+    viewer.algo_params = dict(viewer.algo_params, input_noisy=False,
+                              head_tail_solution="joint constrained")
+    viewer._solve()
+    # noise-free constrained fit recovers all four points at the GT keypoints
+    for el in ["P1_tail", "P2_nose", "P3_left_wing", "P4_right_wing"]:
+        gt = viewer.point3d(el, "GT")
+        assert np.linalg.norm(viewer.point3d(el, "Computed") - gt) < 0.01, el
+    rej = viewer.doc["Rejection"]
+    assert rej is not None
+    assert rej["reject"] is False            # a clean GT frame is accepted
+    assert set(rej) >= {"reject", "reasons", "hard_reasons", "soft_reasons",
+                        "usable", "view_angle_deg"}
+    # Results block schema is unchanged (rejection lives in its own block).
+    assert set(viewer.doc["Results"]) == {"source", "errors_2D_px",
+                                          "errors_3D_m", "mean_error_3D_m",
+                                          "table_3D"}
+
+def test_non_joint_solve_clears_rejection(viewer):
+    viewer.algo_params = dict(viewer.algo_params, input_noisy=False,
+                              head_tail_solution="joint constrained")
+    viewer._solve()
+    assert viewer.doc["Rejection"] is not None
+    viewer.algo_params = dict(viewer.algo_params, head_tail_solution="#1")
+    viewer._solve()
+    assert viewer.doc["Rejection"] is None   # stale verdict cleared
+
+def test_reject_banner_reflects_verdict(viewer):
+    viewer.doc["Rejection"] = {"reject": True, "reasons": ["NONPHYSICAL"],
+                               "hard_reasons": ["NONPHYSICAL"],
+                               "soft_reasons": [], "usable": {},
+                               "view_angle_deg": 45.0}
+    viewer.render()
+    assert "REJECTED" in viewer._reject_banner.get_text()
+    viewer.doc["Rejection"] = {"reject": False, "reasons": ["L2_UNOBSERVABLE"],
+                               "hard_reasons": [],
+                               "soft_reasons": ["L2_UNOBSERVABLE"],
+                               "usable": {}, "view_angle_deg": 85.0}
+    viewer.render()
+    assert "accepted" in viewer._reject_banner.get_text()
+    viewer.doc["Rejection"] = None
+    viewer.render()
+    assert viewer._reject_banner.get_text() == ""
+
+def test_rejection_shown_in_results_text(viewer):
+    viewer.algo_params = dict(viewer.algo_params, input_noisy=False,
+                              head_tail_solution="joint constrained")
+    viewer._solve()
+    assert "Verdict" in viewer._results_table_text()
+
+def test_invalid_numeric_param_raises(viewer):
+    from main import algo_params
+    with pytest.raises(ValueError):
+        algo_params(override={"sigma_px": "not-a-number"})

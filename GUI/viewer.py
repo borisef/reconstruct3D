@@ -836,11 +836,23 @@ class AircraftViewer:
         self._btn_params = Button(ax_prm, "Set Algo Params")
         self._btn_params.on_clicked(self._on_set_params)
 
+        # Set Weights: directly under Set Algo Params (not implemented yet --
+        # per-keypoint confidence weights for "joint constrained").
+        ax_wts = self.fig.add_axes([0.182, 0.273, 0.081, 0.048])
+        self._btn_weights = Button(ax_wts, "Set Weights")
+        self._btn_weights.on_clicked(self._on_set_weights)
+
         for btn in (self._btn_load, self._btn_save, self._btn_solve,
-                    self._btn_params, self._btn_noise_up,
+                    self._btn_params, self._btn_weights, self._btn_noise_up,
                     self._btn_noise_down):
             btn.label.set_fontsize(8)
         self._btn_solve.label.set_fontweight("bold")   # emphasize Solve
+
+        # Reject/accept banner for "joint constrained": figure-level so it shows
+        # over whichever view is active. Updated in render() from doc["Rejection"].
+        self._reject_banner = self.fig.text(
+            0.63, 0.978, "", fontsize=11, fontweight="bold",
+            ha="center", va="top", color="#b00020")
 
         self._status = self.fig.text(
             0.015, 0.283, self._status_text(), fontsize=7, va="top",
@@ -1268,8 +1280,13 @@ class AircraftViewer:
             self._last_solve_source = \
                 "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
             self._sync_visibility()
+            rej = self.doc.get("Rejection")
+            mark = ""
+            if rej and rej.get("reject"):
+                mark = "  [REJECT: " + ",".join(
+                    rej.get("hard_reasons") or rej.get("reasons") or []) + "]"
             self._status.set_text(self._status_text()
-                                  + f"  [solved: {self._params_text()}]")
+                                  + f"  [solved: {self._params_text()}]" + mark)
         except Exception as exc:  # pragma: no cover - surfaced in the GUI
             self._status.set_text(f"solve failed: {exc}")
         self._grid.draw()
@@ -1300,14 +1317,68 @@ class AircraftViewer:
                               + f"  [params: {self._params_text()}]")
         self.fig.canvas.draw_idle()
 
+    def _on_set_weights(self, _event):
+        """Set Weights button: per-keypoint confidence weights (not implemented).
+
+        The "joint constrained" solver accepts per-point detector confidence
+        scores (paper Part III); wiring them to a form is still to do, so the
+        solve currently runs with equal weights (scores = 1).
+        """
+        self._show_info(
+            "Set Weights",
+            "Per-keypoint confidence weights are not implemented yet.\n\n"
+            "The 'joint constrained' solver currently runs with equal weights "
+            "(scores = 1 for all four keypoints).")
+
+    # --------------------------------------------------- rejection verdict #
+    def _update_reject_banner(self):
+        """Set the figure-level reject/accept banner from doc['Rejection']."""
+        if not hasattr(self, "_reject_banner"):
+            return
+        rej = self.doc.get("Rejection")
+        if not rej:                                   # None / absent / cleared
+            self._reject_banner.set_text("")
+            return
+        if rej.get("reject"):
+            reasons = rej.get("hard_reasons") or rej.get("reasons") or []
+            self._reject_banner.set_color("#b00020")
+            self._reject_banner.set_text("FRAME REJECTED  —  " +
+                                         ", ".join(reasons))
+        elif rej.get("soft_reasons"):
+            self._reject_banner.set_color("#b8860b")
+            self._reject_banner.set_text("accepted (joint constrained)  —  soft: "
+                                         + ", ".join(rej["soft_reasons"]))
+        else:
+            self._reject_banner.set_color("#1a7f37")
+            self._reject_banner.set_text("accepted (joint constrained)")
+
+    def _rejection_lines(self, rej):
+        """Monospace verdict/reasons/usable block for the results-view tables."""
+        verdict = "REJECT" if rej.get("reject") else "accept"
+        lines = ["", f"Verdict      {verdict}"]
+        reasons = rej.get("reasons") or []
+        if reasons:
+            lines.append("Reasons      " + ", ".join(reasons))
+        usable = rej.get("usable") or {}
+        if usable:
+            ok = [k for k, v in usable.items() if v]
+            lines.append("Usable       " + (", ".join(ok) if ok else "none"))
+        va = rej.get("view_angle_deg")
+        if va is not None:
+            lines.append(f"ViewAngle    {va:.1f} deg")
+        return "\n".join(lines)
+
     def _ask_algo_params(self):
         """Modal algorithm-parameters form; returns a params dict or None.
 
-        Current parameters: "Input Type: Noisy" checkbox, the "Head/Tail
-        solution" dropdown (#1 / #2 / Average / Joint with wings) and the
-        "Velocity" dropdown (vel_vec / corrected_by_2D_vel_vec). The form opens
-        pre-filled with the current parameters (``self.algo_params``), so it
-        always shows the last choice.
+        Parameters: the "Input Type: Noisy" checkbox, the "Head/Tail solution"
+        dropdown (#1 / #2 / Average / Joint with wings / joint constrained), the
+        "Velocity" dropdown (vel_vec / corrected_by_2D_vel_vec), and -- in the
+        "Joint-solver parameters" box -- the noise model (sigma_px, sigma_V_deg)
+        and every "joint constrained" knob: the shape/ratio/size/alpha bounds,
+        the robust loss and f_scale, and the rejection thresholds and gates.
+        The form opens pre-filled with the current parameters
+        (``self.algo_params``), so it always shows the last choice.
 
         The viewer already owns matplotlib's Tk root, so this opens a Toplevel
         over it rather than a second ``tk.Tk()`` -- two live Tk interpreters
@@ -1317,6 +1388,7 @@ class AircraftViewer:
         try:
             import tkinter as tk
             from tkinter import ttk
+            from tkinter import messagebox
         except Exception:
             return None
 
@@ -1351,18 +1423,76 @@ class AircraftViewer:
         vel.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
         vel.set(cur["velocity_source"])          # open on the last choice
 
+        # Joint-solver parameters (every algorithm parameter lives on this one
+        # form; the bounds/robustness/gates apply to "joint constrained" only,
+        # sigma_px/sigma_V_deg to both joint methods). A blank L1/L2/ratio bound
+        # disables it. Defaults are the DEFAULT_ALGO_PARAMS defaults.
+        jf = ttk.LabelFrame(frm, text="Joint-solver parameters", padding=8)
+        jf.grid(row=3, column=0, columnspan=2, sticky="we", pady=(10, 0))
+
+        def _fmt(x):
+            return "" if x is None else f"{x:g}"
+
+        entries = {}
+        fields = [
+            ("sigma_px", "Keypoint noise sigma_px [px]"),
+            ("sigma_V_deg", "Velocity noise sigma_V [deg]"),
+            ("ratio_max", "Max L1/L2 ratio k (blank=off)"),
+            ("f_scale", "Robust loss f_scale [sigma]"),
+            ("alpha_min", "alpha min"),
+            ("alpha_max", "alpha max"),
+            ("L1_min", "L1 min [m] (blank=off)"),
+            ("L1_max", "L1 max [m] (blank=off)"),
+            ("L2_min", "L2 min [m] (blank=off)"),
+            ("L2_max", "L2 max [m] (blank=off)"),
+            ("p_value", "Reject chi2 p-value"),
+            ("cond_max", "Reject cond(J) max"),
+            ("gate_px", "Gate min body/wing [px]"),
+            ("gate_angle_min_deg", "Gate nose-on angle [deg]"),
+            ("gate_angle_max_deg", "Gate broadside angle [deg]"),
+            ("gate_sigma_alpha", "Gate sigma_alpha max"),
+            ("plausible_L_min", "Plausible L min [m]"),
+            ("plausible_L_max", "Plausible L max [m]"),
+        ]
+        for i, (key, label) in enumerate(fields):
+            r, c = divmod(i, 2)
+            cell = ttk.Frame(jf)
+            cell.grid(row=r, column=c, sticky="w", padx=(0, 12), pady=2)
+            ttk.Label(cell, text=label, width=26, anchor="w") \
+                .grid(row=0, column=0)
+            var = tk.StringVar(win, _fmt(cur[key]))
+            ttk.Entry(cell, textvariable=var, width=8).grid(row=0, column=1)
+            entries[key] = var
+
+        rloss = len(fields) // 2 + 1
+        ttk.Label(jf, text="Robust loss") \
+            .grid(row=rloss, column=0, sticky="w", pady=(4, 0))
+        loss = ttk.Combobox(jf, state="readonly", values=algo.LOSS_OPTIONS,
+                           width=10)
+        loss.grid(row=rloss, column=1, sticky="w", pady=(4, 0))
+        loss.set(cur["loss"])
+
         result = {}
 
         def _ok():
-            result["params"] = {"input_noisy": bool(noisy.get()),
-                                "head_tail_solution": combo.get(),
-                                "velocity_source": vel.get()}
+            params = {"input_noisy": bool(noisy.get()),
+                      "head_tail_solution": combo.get(),
+                      "velocity_source": vel.get(),
+                      "loss": loss.get()}
+            for key, var in entries.items():
+                params[key] = var.get().strip()
+            try:
+                algo.algo_params(override=params)      # validate before closing
+            except ValueError as exc:
+                messagebox.showerror("Invalid parameter", str(exc), parent=win)
+                return
+            result["params"] = params
             win.destroy()
 
         ttk.Button(frm, text="OK", command=_ok) \
-            .grid(row=3, column=0, pady=(12, 0))
+            .grid(row=4, column=0, pady=(12, 0))
         ttk.Button(frm, text="Cancel", command=win.destroy) \
-            .grid(row=3, column=1, pady=(12, 0))
+            .grid(row=4, column=1, pady=(12, 0))
 
         try:
             if parent is not None:
@@ -1564,6 +1694,7 @@ class AircraftViewer:
 
     def render(self):
         self._refresh_corrected_velocity()
+        self._update_reject_banner()
         # The scenario-results view owns its own stacked axes; keep them hidden
         # for every other view.
         for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang):
@@ -1698,6 +1829,9 @@ class AircraftViewer:
         else:
             lines = ["|err| (px) vs GT (computed)"]
             lines += [f"  {name:<14s}{e:8.2f}" for name, e in err_c.items()]
+        rej = self.doc.get("Rejection")
+        if rej:
+            lines.append(self._rejection_lines(rej))
         return "\n".join(lines)
 
     def _render_results_2d(self):
@@ -1795,14 +1929,18 @@ class AircraftViewer:
 
         Returns a dict of aligned arrays over every frame carrying a Computed
         solution: ``frames``, ``e2d_c`` / ``e2d_n`` (px, Computed-vs-GT and the
-        Noisy-vs-GT baseline), ``e3d`` (m), and the geometric attitude errors
-        ``body_angle`` / ``roll`` (deg). Reuses the main.py error helpers. None
-        when no scenario is loaded or no frame has been solved yet.
+        Noisy-vs-GT baseline), ``e3d`` (m), the geometric attitude errors
+        ``body_angle`` / ``roll`` (deg), and -- for "joint constrained" --
+        ``reject`` (bool, the per-frame verdict) plus ``has_verdict`` (True if
+        any frame carries a Rejection block at all). Reuses the main.py error
+        helpers. None when no scenario is loaded or no frame has been solved yet.
         """
         if self._scenario is None:
             return None
         cols = {k: [] for k in
-                ("frames", "e2d_c", "e2d_n", "e3d", "body_angle", "roll")}
+                ("frames", "e2d_c", "e2d_n", "e3d", "body_angle", "roll",
+                 "reject")}
+        has_verdict = False
         for i, d in enumerate(self._scenario["docs"]):
             ec = algo.reprojection_errors_px(d, "GT")
             if ec is None:                       # frame not solved -> skip
@@ -1810,20 +1948,42 @@ class AircraftViewer:
             en = algo.pixel_errors_2d(d, "Noisy_GT", "GT")
             e3 = algo.keypoint_errors_3d(d)
             ang = algo.orientation_errors_deg(d)
+            rej = d.get("Rejection")
+            has_verdict = has_verdict or (rej is not None)
             cols["frames"].append(i)
             cols["e2d_c"].append(ec["mean"])
             cols["e2d_n"].append(en["mean"] if en else np.nan)
             cols["e3d"].append(e3["mean"] if e3 else np.nan)
             cols["body_angle"].append(ang["body_angle"] if ang else np.nan)
             cols["roll"].append(ang["roll"] if ang else np.nan)
+            cols["reject"].append(bool(rej.get("reject")) if rej else False)
         if not cols["frames"]:
             return None
-        return {k: np.array(v) for k, v in cols.items()}
+        out = {k: np.array(v) for k, v in cols.items()}
+        out["has_verdict"] = has_verdict
+        return out
+
+    def _mark_rejected_frames(self, ax, frames, reject, yvals, label=False):
+        """Overlay "joint constrained" rejected frames on a scenario subplot.
+
+        A translucent red vertical band marks each rejected frame (so an error
+        peak sitting under a band is a peak that was rejected), with red X
+        markers on the plotted series at those frames for a precise read.
+        """
+        idx = np.where(reject)[0] if reject is not None else np.array([], int)
+        if idx.size == 0:
+            return
+        for f in frames[idx]:
+            ax.axvspan(f - 0.5, f + 0.5, color="#d62728", alpha=0.12, zorder=0)
+        ax.plot(frames[idx], np.asarray(yvals, float)[idx], linestyle="none",
+                marker="x", markersize=7, markeredgewidth=1.6, color="#d62728",
+                zorder=5, label=("rejected" if label else None))
 
     def _render_scenario_results(self):
         """Error over the whole scenario: 2D (Computed-vs-GT and the Noisy-vs-GT
         baseline, px) on top, 3D (Computed-vs-GT, m) in the middle, attitude
-        error (body-axis yaw+pitch and roll, deg) at the bottom."""
+        error (body-axis yaw+pitch and roll, deg) at the bottom. "joint
+        constrained" rejected frames are shaded red across all three."""
         ax2d, ax3d, axang = self._ax_sc2d, self._ax_sc3d, self._ax_scang
         for a in (ax2d, ax3d, axang):
             a.clear()
@@ -1846,6 +2006,8 @@ class AircraftViewer:
                   label="Noisy_GT → GT (baseline)")
         ax2d.plot(frames, s["e2d_c"], color=SCN_COMPUTED, lw=1.6,
                   label="Computed → GT")
+        self._mark_rejected_frames(ax2d, frames, s["reject"], s["e2d_c"],
+                                   label=True)
         ax2d.set_ylabel("2D error (px)")
         ax2d.set_title("Scenario results — mean error per frame")
         ax2d.grid(True, linestyle=":", alpha=0.4)
@@ -1854,6 +2016,8 @@ class AircraftViewer:
 
         ax3d.plot(frames, s["e3d"], color=SCN_3D, lw=1.6,
                   label="Computed → GT (3D)")
+        self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
+                                   label=True)
         ax3d.set_ylabel("3D error (m)")
         ax3d.grid(True, linestyle=":", alpha=0.4)
         ax3d.legend(loc="upper right", fontsize=8)
@@ -1862,6 +2026,8 @@ class AircraftViewer:
         axang.plot(frames, s["body_angle"], color=SCN_BODYANG, lw=1.6,
                    label="body angle (yaw+pitch)")
         axang.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
+        self._mark_rejected_frames(axang, frames, s["reject"], s["body_angle"],
+                                   label=True)
         axang.set_ylabel("attitude err (°)")
         axang.set_xlabel("frame")
         axang.grid(True, linestyle=":", alpha=0.4)
@@ -1870,7 +2036,7 @@ class AircraftViewer:
         # Aggregate box (NaN frames -- missing noisy/3D/attitude -- ignored).
         n = len(frames)
         beat = int(np.sum(s["e2d_c"] < s["e2d_n"]))   # frames computed beats noise
-        txt = "\n".join([
+        rows = [
             f"frames solved : {n}",
             f"2D computed   : {np.nanmean(s['e2d_c']):6.2f} px (mean)",
             f"2D noisy base : {np.nanmean(s['e2d_n']):6.2f} px (mean)",
@@ -1878,7 +2044,12 @@ class AircraftViewer:
             f"body angle    : {np.nanmean(s['body_angle']):6.2f} °  (mean)",
             f"roll          : {np.nanmean(s['roll']):6.2f} °  (mean)",
             f"2D beats noise: {beat}/{n} frames",
-        ])
+        ]
+        # "joint constrained" only: how many frames the verdict rejected.
+        if s.get("has_verdict"):
+            rej_n = int(np.sum(s["reject"]))
+            rows.append(f"rejected      : {rej_n}/{n} frames")
+        txt = "\n".join(rows)
         ax2d.text(0.01, 0.03, txt, transform=ax2d.transAxes, va="bottom",
                   ha="left", fontsize=8, family="monospace", color="#222222",
                   bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
@@ -2570,6 +2741,9 @@ class AircraftViewer:
         rl = "-" if ang is None else f"{ang['roll']:.2f}"
         table += "\n" + "BodyAngErr(°)".ljust(11) + ba.rjust(wid)
         table += "\n" + "RollErr (°)".ljust(11) + rl.rjust(wid)
+        rej = self.doc.get("Rejection")
+        if rej:
+            table += "\n" + self._rejection_lines(rej)
         return table
 
     def _render_results_3d(self):

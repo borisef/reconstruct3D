@@ -35,10 +35,13 @@ def _err(doc, name):
 # ── algorithm parameters ──────────────────────────────────────────────────────
 
 def test_default_params():
-    assert DEFAULT_ALGO_PARAMS == {"input_noisy": True,
-                                   "head_tail_solution": "#1",
-                                   "velocity_source": "vel_vec"}
-    assert HEAD_TAIL_OPTIONS == ["#1", "#2", "Average", "Joint with wings"]
+    # Core defaults (the joint-constrained knobs are added on top; see
+    # test_viewer_algo_params.test_new_algo_params_in_defaults).
+    assert DEFAULT_ALGO_PARAMS["input_noisy"] is True
+    assert DEFAULT_ALGO_PARAMS["head_tail_solution"] == "#1"
+    assert DEFAULT_ALGO_PARAMS["velocity_source"] == "vel_vec"
+    assert HEAD_TAIL_OPTIONS == ["#1", "#2", "Average", "Joint with wings",
+                                 "joint constrained"]
     assert VELOCITY_OPTIONS == ["vel_vec", "corrected_by_2D_vel_vec"]
 
 def test_algo_params_rejects_bad_velocity_source():
@@ -225,9 +228,10 @@ def test_output_algorithm_parameters_block():
     doc = _doc()
     solve_document(doc, params={"input_noisy": False,
                                 "head_tail_solution": "Average"})
-    assert doc["Algorithm_parameters"] == {"input_noisy": False,
-                                           "head_tail_solution": "Average",
-                                           "velocity_source": "vel_vec"}
+    block = doc["Algorithm_parameters"]
+    assert block["input_noisy"] is False
+    assert block["head_tail_solution"] == "Average"
+    assert block["velocity_source"] == "vel_vec"
 
 def test_doc_params_reused_on_next_solve():
     # A saved document carries its parameters; re-solving honours them.

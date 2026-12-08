@@ -1,0 +1,120 @@
+"""Tests for the 'Scenario results' view (per-frame error time-series)."""
+import os
+
+import numpy as np
+import pytest
+import matplotlib.pyplot as plt
+
+import main as algo
+from viewer import AircraftViewer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+INPUT = os.path.join(ROOT, "inputs", "aircraft_input.json")
+
+
+@pytest.fixture
+def viewer():
+    v = AircraftViewer(INPUT)
+    v.build_figure()
+    yield v
+    plt.close(v.fig)
+
+
+def _mini_scenario(v, n=3, noisy=True):
+    """Wrap n solved copies of the input doc as a minimal loaded scenario."""
+    import copy
+    docs = []
+    v.algo_params = dict(v.algo_params, input_noisy=noisy)
+    for _ in range(n):
+        d = copy.deepcopy(v.doc)
+        algo.solve_document(d, params=v.algo_params)
+        docs.append(d)
+    v._scenario = {"docs": docs, "n": n, "prefix": "T_", "label": "t"}
+    v._last_solve_source = "Noisy_GT" if noisy else "GT"
+
+
+# ── view switching ────────────────────────────────────────────────────────────
+
+def test_view_key_is_scenario_results(viewer):
+    viewer._on_view("Scenario results")
+    assert viewer.view == "scenario_results"
+
+def test_renders_without_scenario(viewer):
+    viewer._on_view("Scenario results")   # placeholder path; must not raise
+
+def test_renders_with_scenario(viewer):
+    _mini_scenario(viewer)
+    viewer._on_view("Scenario results")   # real plots; must not raise
+
+# ── error series ──────────────────────────────────────────────────────────────
+
+def test_series_none_without_scenario(viewer):
+    assert viewer._scenario_error_series() is None
+
+def test_series_none_before_any_solve(viewer):
+    import copy
+    docs = [copy.deepcopy(viewer.doc) for _ in range(3)]   # Computed all null
+    viewer._scenario = {"docs": docs, "n": 3, "prefix": "T_", "label": "t"}
+    assert viewer._scenario_error_series() is None
+
+def test_series_shapes_and_values(viewer):
+    _mini_scenario(viewer, n=4, noisy=True)
+    s = viewer._scenario_error_series()
+    assert list(s["frames"]) == [0, 1, 2, 3]
+    for key in ("e2d_c", "e2d_n", "e3d", "body_angle", "roll"):
+        assert s[key].shape == (4,)
+        assert np.all(np.isfinite(s[key]))
+    # Per-ray head/tail solve: Computed reprojects onto the noisy pixel, so the
+    # 2D computed error vs GT matches the noisy baseline vs GT.
+    assert s["e2d_c"] == pytest.approx(s["e2d_n"], abs=0.01)
+    assert np.all(s["body_angle"] >= 0.0) and np.all(s["roll"] >= 0.0)
+
+def test_series_matches_single_frame_helpers(viewer):
+    _mini_scenario(viewer, n=1, noisy=True)
+    s = viewer._scenario_error_series()
+    d = viewer._scenario["docs"][0]
+    ang = algo.orientation_errors_deg(d)
+    assert s["e2d_c"][0] == pytest.approx(
+        algo.reprojection_errors_px(d, "GT")["mean"])
+    assert s["e2d_n"][0] == pytest.approx(
+        algo.pixel_errors_2d(d, "Noisy_GT", "GT")["mean"])
+    assert s["e3d"][0] == pytest.approx(algo.keypoint_errors_3d(d)["mean"])
+    assert s["body_angle"][0] == pytest.approx(ang["body_angle"])
+    assert s["roll"][0] == pytest.approx(ang["roll"])
+
+# ── rejected frames on the scenario plots ─────────────────────────────────────
+
+def _joint_scenario(v, n=3):
+    """n solved copies with the 'joint constrained' verdict attached."""
+    import copy
+    v.algo_params = dict(v.algo_params, input_noisy=False,
+                         head_tail_solution="joint constrained")
+    docs = []
+    for _ in range(n):
+        d = copy.deepcopy(v.doc)
+        algo.solve_document(d, params=v.algo_params)
+        docs.append(d)
+    v._scenario = {"docs": docs, "n": n, "prefix": "T_", "label": "t"}
+    v._last_solve_source = "GT"
+    return docs
+
+def test_reject_series_collected_for_joint_constrained(viewer):
+    _joint_scenario(viewer, n=3)
+    s = viewer._scenario_error_series()
+    assert s["has_verdict"] is True
+    assert s["reject"].shape == (3,)
+    assert s["reject"].dtype == bool
+
+def test_no_verdict_without_joint_constrained(viewer):
+    _mini_scenario(viewer, n=3)
+    s = viewer._scenario_error_series()
+    assert s["has_verdict"] is False
+    assert not np.any(s["reject"])
+
+def test_scenario_renders_with_rejected_frames(viewer):
+    docs = _joint_scenario(viewer, n=3)
+    docs[1]["Rejection"]["reject"] = True       # force a rejected middle frame
+    viewer._on_view("Scenario results")         # overlay path must not raise
+    s = viewer._scenario_error_series()
+    assert bool(s["reject"][1]) is True
+    assert int(np.sum(s["reject"])) == 1

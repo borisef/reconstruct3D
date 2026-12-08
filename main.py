@@ -22,6 +22,8 @@ output document in the *exact same format*, extended with:
     Coordinates_2D.*.Computed : that solution reprojected to pixels
     Algorithm_parameters      : the parameters the solver ran with
     Results                   : 2D reprojection-error + 3D summary tables
+    Rejection                 : "joint constrained" verdict (reject flag + reason
+                                codes + per-output usable flags); None otherwise
 
 Algorithm parameters (defaults in DEFAULT_ALGO_PARAMS, overridable per call
 and persisted in the document):
@@ -37,6 +39,9 @@ and persisted in the document):
                          one least-squares problem (paper Part II): body and
                          wings share one pose and the wing attachment point is
                          estimated rather than assumed at the body midpoint.
+                         "joint constrained" adds physical bounds, a robust loss
+                         and a reject/accept verdict (paper Part III); it writes
+                         the Rejection block below.
 
 Everything else (Camera_parameters, GT values, the 2D GT/Noisy_GT pixels,
 velocity and range) is carried through unchanged. 3D keypoints carry no
@@ -48,6 +53,7 @@ Defaults: INPUT_JSON = inputs/aircraft_input.json,
 
 import argparse
 import os
+import sys
 
 import numpy as np
 
@@ -59,29 +65,93 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_INPUT = os.path.join(HERE, "inputs", "aircraft_input.json")
 DEFAULT_OUTPUT = os.path.join(HERE, "outputs", "aircraft_output.json")
 
-HEAD_TAIL_OPTIONS = ["#1", "#2", "Average", "Joint with wings"]
+# The constrained joint solver (bounds + confidence weights + rejection) is the
+# reference implementation in docs/joint_solver.py; make it importable here.
+_DOCS = os.path.join(HERE, "docs")
+if _DOCS not in sys.path:
+    sys.path.insert(0, _DOCS)
+from joint_solver import solve_joint  # noqa: E402
+
+HEAD_TAIL_OPTIONS = ["#1", "#2", "Average", "Joint with wings",
+                     "joint constrained"]
 # Which velocity vector feeds the solvers. "corrected_by_2D_vel_vec" replaces
 # the noisy velocity's image-plane azimuth with the clean 2D tail->nose
 # direction (keeping its depth tilt); see ru.correct_velocity_with_2d.
 VELOCITY_OPTIONS = ["vel_vec", "corrected_by_2D_vel_vec"]
+# Robust scipy loss applied to the reprojection residuals of "joint
+# constrained" (see docs/joint_solver.py / paper Part III).
+LOSS_OPTIONS = ["linear", "soft_l1", "huber"]
+
+# Joint-solution measurement weights. Only the ratio sigma_px/sigma_V_deg
+# matters for the estimate; both joint solvers ("Joint with wings" and "joint
+# constrained") read them from the parameters below.
+JOINT_SIGMA_PX = 1.0       # assumed keypoint noise, pixels
+JOINT_SIGMA_V_DEG = 1.0    # assumed velocity-direction noise, degrees
+
 DEFAULT_ALGO_PARAMS = {
+    # --- shared across all solutions -------------------------------------
     "input_noisy": True,              # solve from Noisy_GT (else GT)
     "head_tail_solution": "#1",       # see HEAD_TAIL_OPTIONS
     "velocity_source": "vel_vec",     # see VELOCITY_OPTIONS
+    # --- joint solvers: measurement noise model --------------------------
+    "sigma_px": JOINT_SIGMA_PX,       # keypoint noise [px]
+    "sigma_V_deg": JOINT_SIGMA_V_DEG, # velocity-direction noise [deg]
+    # --- "joint constrained" only: bounds (physical limits) --------------
+    # ratio_max is a PHYSICAL sanity bound, not a likely value: k=6 spans wide
+    # deltas (L1/L2 ~ 1/6) to long bodies (~6), so it only fires on genuinely
+    # impossible shapes. k=3 was too tight -- it clamped real wide-wing targets
+    # (e.g. TEST4, L1/L2 ~ 0.33) and rejected good frames. See the paper's
+    # "set every bound at the physical limit, never at the expected value".
+    "ratio_max": 6.0,                 # k in (1/k)L2 <= L1 <= k L2; blank=off
+    "alpha_min": 0.0,                 # wing attachment point box [0, 1]
+    "alpha_max": 1.0,
+    "L1_min": None,                   # absolute body-length box [m]; blank=off
+    "L1_max": None,
+    "L2_min": None,                   # absolute wingspan box [m]; blank=off
+    "L2_max": None,
+    # --- "joint constrained" only: robustness ----------------------------
+    "loss": "linear",                 # see LOSS_OPTIONS
+    "f_scale": 3.0,                   # soft threshold of the robust loss [sigma]
+    # --- "joint constrained" only: rejection thresholds / gates ----------
+    # p_value=1e-5 makes the chi-square fit test reject only GROSS
+    # inconsistencies (bad keypoint, swapped labels, velocity off the body).
+    # The stricter 1e-3 flagged frames whose only fault was a noise model a bit
+    # tighter than the data (set sigma_px / sigma_V_deg to the real noise to
+    # tighten it back up).
+    "p_value": 1e-5,                  # chi-square consistency test
+    "cond_max": 1e7,                  # ill-conditioning safety net
+    "gate_px": 120.0,                 # min projected body/wing length [px]
+    "gate_angle_min_deg": 8.0,        # nose-on gate (L1 unobservable below)
+    "gate_angle_max_deg": 80.0,       # broadside gate (L2/roll above)
+    "gate_sigma_alpha": 0.05,         # alpha observability gate
+    "plausible_L_min": 0.5,           # NONPHYSICAL sanity range for L1, L2 [m]
+    "plausible_L_max": 200.0,
 }
 
-# Joint-solution measurement weights (head_tail_solution == "Joint with
-# wings"). Only the ratio matters for the estimate; sig_uv is derived from the
-# camera focal length so it is comparable to sig_v across cameras.
-JOINT_SIGMA_PX = 1.0       # assumed keypoint noise, pixels
-JOINT_SIGMA_V_DEG = 1.0    # assumed velocity-direction noise, degrees
+# Parameters coerced to a float (must always be present / non-blank).
+_REQUIRED_FLOAT_PARAMS = (
+    "sigma_px", "sigma_V_deg", "alpha_min", "alpha_max", "f_scale",
+    "p_value", "cond_max", "gate_px", "gate_angle_min_deg",
+    "gate_angle_max_deg", "gate_sigma_alpha", "plausible_L_min",
+    "plausible_L_max")
+# Parameters coerced to a float OR None (blank disables the bound).
+_OPTIONAL_FLOAT_PARAMS = ("ratio_max", "L1_min", "L1_max", "L2_min", "L2_max")
+
+
+def _opt_float(x):
+    """float(x), but None/"" -> None (a disabled optional bound)."""
+    if x is None or (isinstance(x, str) and x.strip() == ""):
+        return None
+    return float(x)
 
 
 def algo_params(doc=None, override=None):
     """Effective algorithm parameters: defaults <- doc block <- override.
 
-    Unknown keys are ignored so documents stay forward-compatible; an invalid
-    head_tail_solution raises ValueError.
+    Unknown keys are ignored so documents stay forward-compatible. Numeric
+    parameters are coerced to float (the optional size/ratio bounds to float or
+    None); an invalid head_tail_solution / velocity_source / loss raises
+    ValueError, as does a non-numeric required parameter.
     """
     p = dict(DEFAULT_ALGO_PARAMS)
     for src in ((doc or {}).get("Algorithm_parameters") or {}, override or {}):
@@ -92,8 +162,49 @@ def algo_params(doc=None, override=None):
     if p["velocity_source"] not in VELOCITY_OPTIONS:
         raise ValueError(f"velocity_source must be one of "
                          f"{VELOCITY_OPTIONS}, got {p['velocity_source']!r}")
+    if p["loss"] not in LOSS_OPTIONS:
+        raise ValueError(f"loss must be one of {LOSS_OPTIONS}, got {p['loss']!r}")
     p["input_noisy"] = bool(p["input_noisy"])
+    try:
+        for k in _REQUIRED_FLOAT_PARAMS:
+            p[k] = float(p[k])
+        for k in _OPTIONAL_FLOAT_PARAMS:
+            p[k] = _opt_float(p[k])
+    except (TypeError, ValueError):
+        raise ValueError(f"parameter {k!r} must be a number, got {p[k]!r}")
     return p
+
+
+def _range_or_none(lo, hi):
+    """(lo, hi) for solve_joint, or None when either end is unset."""
+    return None if lo is None or hi is None else (float(lo), float(hi))
+
+
+def rejection_block(res):
+    """JSON-serialisable rejection summary from a ``solve_joint`` result dict.
+
+    Carries the verdict (``reject`` + reason codes), the per-output ``usable``
+    flags and the diagnostics the GUI surfaces (view angle, cost/dof,
+    conditioning, projected lengths). Kept as its own document block
+    (``doc["Rejection"]``) so the Results block schema is unchanged.
+    """
+    def _f(x):
+        return None if x is None else float(x)
+    return {
+        "reject": bool(res["reject"]),
+        "reasons": list(res["reasons"]),
+        "hard_reasons": list(res["hard_reasons"]),
+        "soft_reasons": list(res["soft_reasons"]),
+        "usable": {k: bool(v) for k, v in res["usable"].items()},
+        "view_angle_deg": _f(res.get("view_angle_deg")),
+        "cost": _f(res.get("cost")),
+        "dof": None if res.get("dof") is None else int(res["dof"]),
+        "axis_dot": _f(res.get("axis_dot")),
+        "jac_cond": _f(res.get("jac_cond")),
+        "body_px": _f(res.get("body_px")),
+        "wing_px": _f(res.get("wing_px")),
+        "at_bound": bool(res.get("at_bound")),
+    }
 
 
 def _normalized_2d(doc, name, source, fx, fy, cx, cy):
@@ -160,10 +271,37 @@ def solve_document(doc, params=None):
         V = V_corr
 
     choice = p["head_tail_solution"]
-    if choice == "Joint with wings":
+    # Rejection verdict is produced only by "joint constrained"; clear any stale
+    # one so a re-solve with another method does not leave the old verdict.
+    doc["Rejection"] = None
+    if choice == "joint constrained":
+        # Bounded, weighted single-shot fit with a reject/accept verdict
+        # (paper Part III, docs/joint_solver.py). It consumes PIXEL keypoints
+        # and a single focal length (square pixels: fx == fy here by design).
+        kp_px = np.array([[doc["Coordinates_2D"][name][source]["u"],
+                           doc["Coordinates_2D"][name][source]["v"]]
+                          for name in aio.KEYPOINTS_2D], dtype=float)
+        res = solve_joint(
+            kp_px, V, D, f=fx, cx=cx, cy=cy,
+            sigma_px=p["sigma_px"], sigma_V_deg=p["sigma_V_deg"],
+            scores=None,                              # weights: Set Weights (TODO)
+            ratio_max=p["ratio_max"],
+            L1_range=_range_or_none(p["L1_min"], p["L1_max"]),
+            L2_range=_range_or_none(p["L2_min"], p["L2_max"]),
+            alpha_range=(p["alpha_min"], p["alpha_max"]),
+            loss=p["loss"], f_scale=p["f_scale"],
+            p_value=p["p_value"], cond_max=p["cond_max"],
+            plausible_L=(p["plausible_L_min"], p["plausible_L_max"]),
+            gate_px=p["gate_px"],
+            gate_angle_deg=(p["gate_angle_min_deg"], p["gate_angle_max_deg"]),
+            gate_sigma_alpha=p["gate_sigma_alpha"])
+        P = np.asarray(res["P"], dtype=float)
+        P1, P2, P3, P4 = P[0], P[1], P[2], P[3]
+        doc["Rejection"] = rejection_block(res)
+    elif choice == "Joint with wings":
         # One least-squares fit of all four keypoints (paper Part II).
-        sig_uv = JOINT_SIGMA_PX / fx
-        sig_v = np.deg2rad(JOINT_SIGMA_V_DEG)
+        sig_uv = p["sigma_px"] / fx
+        sig_v = np.deg2rad(p["sigma_V_deg"])
         P1, P2, P3, P4 = ru.joint_solution(
             u1, v1, u2, v2, u3, v3, u4, v4, V, D, sig_uv=sig_uv, sig_v=sig_v)
     else:
