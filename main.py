@@ -128,6 +128,17 @@ DEFAULT_ALGO_PARAMS = {
     "plausible_L_max": 200.0,
 }
 
+# Per-keypoint confidence weights for "joint constrained" (the Set Weights form).
+# Weights derive from the random keypoint offset; see compute_weights().
+WEIGHT_RELATION_OPTIONS = ["linear", "pow2", "sqrt"]
+DEFAULT_WEIGHT_PARAMS = {
+    "disable_weights": True,              # True -> all weights 1 (scores=None)
+    "min_weight": 0.1,
+    "max_weight": 1.0,
+    "error2weight_relation": "linear",    # see WEIGHT_RELATION_OPTIONS
+    "probability_random_weight": 0.25,    # per-keypoint chance of a random weight
+}
+
 # Parameters coerced to a float (must always be present / non-blank).
 _REQUIRED_FLOAT_PARAMS = (
     "sigma_px", "sigma_V_deg", "alpha_min", "alpha_max", "f_scale",
@@ -207,6 +218,77 @@ def rejection_block(res):
     }
 
 
+def weight_params(doc=None, override=None):
+    """Effective weight parameters: defaults <- doc block <- override.
+
+    Unknown keys are ignored; the relation is validated and the numbers coerced
+    to float (a bad value raises ValueError).
+    """
+    p = dict(DEFAULT_WEIGHT_PARAMS)
+    for src in ((doc or {}).get("Weight_parameters") or {}, override or {}):
+        p.update({k: v for k, v in src.items() if k in p})
+    if p["error2weight_relation"] not in WEIGHT_RELATION_OPTIONS:
+        raise ValueError(f"error2weight_relation must be one of "
+                         f"{WEIGHT_RELATION_OPTIONS}, got "
+                         f"{p['error2weight_relation']!r}")
+    p["disable_weights"] = bool(p["disable_weights"])
+    try:
+        for k in ("min_weight", "max_weight", "probability_random_weight"):
+            p[k] = float(p[k])
+    except (TypeError, ValueError):
+        raise ValueError(f"weight parameter {k!r} must be a number, got {p[k]!r}")
+    return p
+
+
+def compute_weights(doc, wparams, source="Noisy_GT"):
+    """Per-keypoint confidence scores for "joint constrained", or None.
+
+    Weights derive from the random keypoint offset -- the pixel error of each
+    ``source`` keypoint vs its GT. Pipeline (paper Part III, Set Weights form):
+
+      1. error per keypoint, e_i = |source_i - GT_i| in pixels;
+      2. min-max normalise the four errors to t in [0, 1] (smallest -> 0);
+      3. apply the error->weight relation: linear (t), pow2 (t^2) or sqrt;
+      4. map to a weight that FALLS with error: max_weight at t = 0 down to
+         min_weight at t = 1 (a large added offset -> a small weight);
+      5. with probability_random_weight, replace a keypoint's weight by a
+         uniform draw in [min_weight, max_weight].
+
+    So the smallest-error keypoint maps to max_weight (most trusted) and the
+    largest-error keypoint to min_weight. The random draw is seeded from the
+    offset, so the weights are stable for a given noise realisation (display and
+    solve agree). Returns ``{p1_tail: w, ...}`` or None when weighting is
+    disabled or the GT/``source`` pixels are missing.
+    """
+    if wparams.get("disable_weights"):
+        return None
+    errs = []
+    for name in aio.KEYPOINTS_2D:
+        g = doc["Coordinates_2D"][name].get("GT")
+        s = doc["Coordinates_2D"][name].get(source)
+        if g is None or s is None:
+            return None
+        errs.append(float(np.hypot(s["u"] - g["u"], s["v"] - g["v"])))
+    errs = np.asarray(errs)
+    lo, hi = float(wparams["min_weight"]), float(wparams["max_weight"])
+    span = float(errs.max() - errs.min())
+    t = (errs - errs.min()) / span if span > 1e-12 else np.zeros(4)
+    rel = wparams["error2weight_relation"]
+    if rel == "pow2":
+        t = t ** 2
+    elif rel == "sqrt":
+        t = np.sqrt(t)
+    w = hi - t * (hi - lo)              # large offset (t->1) -> small weight (lo)
+    # Reproducible per noise realisation: seed from the offset magnitudes.
+    seed = int(abs(np.sum(errs) * 1e6)) & 0xFFFFFFFF
+    rng = np.random.default_rng(seed)
+    pr = float(wparams["probability_random_weight"])
+    for i in range(4):
+        if rng.random() < pr:
+            w[i] = rng.uniform(lo, hi)
+    return {name: float(w[i]) for i, name in enumerate(aio.KEYPOINTS_2D)}
+
+
 def _normalized_2d(doc, name, source, fx, fy, cx, cy):
     """Normalized (u, v) of a 2D keypoint variant (stored in pixels)."""
     px = doc["Coordinates_2D"][name][source]
@@ -238,7 +320,7 @@ def corrected_velocity(doc, source):
     return ru.correct_velocity_with_2d(V, u2 - u1, v2 - v1)
 
 
-def solve_document(doc, params=None):
+def solve_document(doc, params=None, weights=None):
     """Fill the Computed 3D variants in ``doc`` (mutated in place); return it.
 
     Solves from the 2D pixel keypoints, velocity vector and range of the
@@ -271,9 +353,11 @@ def solve_document(doc, params=None):
         V = V_corr
 
     choice = p["head_tail_solution"]
-    # Rejection verdict is produced only by "joint constrained"; clear any stale
-    # one so a re-solve with another method does not leave the old verdict.
+    # Rejection verdict and per-keypoint weights are produced only by "joint
+    # constrained"; clear any stale ones so a re-solve with another method does
+    # not leave them behind.
     doc["Rejection"] = None
+    doc["Weights"] = None
     if choice == "joint constrained":
         # Bounded, weighted single-shot fit with a reject/accept verdict
         # (paper Part III, docs/joint_solver.py). It consumes PIXEL keypoints
@@ -281,10 +365,17 @@ def solve_document(doc, params=None):
         kp_px = np.array([[doc["Coordinates_2D"][name][source]["u"],
                            doc["Coordinates_2D"][name][source]["v"]]
                           for name in aio.KEYPOINTS_2D], dtype=float)
+        # Per-keypoint confidence weights (Set Weights); None -> equal weights.
+        wp = weight_params(doc, weights)
+        wdict = compute_weights(doc, wp, source)
+        scores = (np.array([wdict[name] for name in aio.KEYPOINTS_2D])
+                  if wdict is not None else None)
+        doc["Weights"] = wdict
+        doc["Weight_parameters"] = dict(wp)
         res = solve_joint(
             kp_px, V, D, f=fx, cx=cx, cy=cy,
             sigma_px=p["sigma_px"], sigma_V_deg=p["sigma_V_deg"],
-            scores=None,                              # weights: Set Weights (TODO)
+            scores=scores,
             ratio_max=p["ratio_max"],
             L1_range=_range_or_none(p["L1_min"], p["L1_max"]),
             L2_range=_range_or_none(p["L2_min"], p["L2_max"]),

@@ -1,5 +1,6 @@
 """Tests for the 'Scenario results' view (per-frame error time-series)."""
 import os
+import types
 
 import numpy as np
 import pytest
@@ -118,3 +119,44 @@ def test_scenario_renders_with_rejected_frames(viewer):
     s = viewer._scenario_error_series()
     assert bool(s["reject"][1]) is True
     assert int(np.sum(s["reject"])) == 1
+
+# ── interactive scenario plots (drag=zoom, click=frame, dbl=reset) ────────────
+
+def _ev(ax, x_pix, xdata, dbl=False):
+    return types.SimpleNamespace(inaxes=ax, x=x_pix, y=100, xdata=xdata,
+                                 ydata=1.0, dblclick=dbl)
+
+def test_scn_drag_zooms_x(viewer):
+    _mini_scenario(viewer, n=10)
+    viewer._on_view("Scenario results")
+    ax = viewer._ax_sc2d
+    viewer._on_scn_press(_ev(ax, 100, 2.0))
+    viewer._on_scn_release(_ev(ax, 400, 7.0))
+    assert viewer._scn_xlim == (2.0, 7.0)
+
+def test_scn_double_click_resets(viewer):
+    _mini_scenario(viewer, n=10)
+    viewer._on_view("Scenario results")
+    viewer._scn_xlim = (2.0, 7.0)
+    viewer._on_scn_press(_ev(viewer._ax_sc2d, 100, 3.0, dbl=True))
+    assert viewer._scn_xlim is None
+
+def test_scn_click_goes_to_nearest_frame(viewer):
+    _mini_scenario(viewer, n=10)
+    viewer._on_view("Scenario results")
+    ax = viewer._ax_sc2d
+    viewer._on_scn_press(_ev(ax, 300, 5.8))
+    viewer._on_scn_release(_ev(ax, 301, 5.8))   # tiny move => a click
+    assert viewer._frame_idx == 6
+
+def test_scn_press_ignored_outside_scenario_view(viewer):
+    _mini_scenario(viewer, n=10)
+    viewer._on_view("2D")
+    viewer._on_scn_press(_ev(viewer._ax_sc2d, 100, 2.0))
+    assert viewer._scn_press is None
+
+def test_scn_renders_zoomed(viewer):
+    _mini_scenario(viewer, n=10)
+    viewer._scn_xlim = (2.0, 7.0)
+    viewer._on_view("Scenario results")         # applies the x-zoom, must not raise
+    assert viewer._ax_sc2d.get_xlim()[0] == pytest.approx(2.0, abs=0.01)

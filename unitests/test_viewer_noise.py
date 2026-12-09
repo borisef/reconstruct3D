@@ -137,6 +137,10 @@ def test_velocity_sigma_floors_at_zero(viewer):
 
 # ── Range noise ───────────────────────────────────────────────────────────────
 
+def test_range_sigma_default_is_zero(viewer):
+    assert viewer.noise_sigma["Range"] == 0.0
+    assert NOISE_PARAMS["Range"]["default"] == 0.0
+
 def test_range_sigma_caps_at_max(viewer):
     viewer._on_noise_target("Range")
     for _ in range(40):

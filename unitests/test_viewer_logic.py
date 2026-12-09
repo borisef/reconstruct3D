@@ -86,6 +86,55 @@ def test_toggle_enables_noisy_gt(viewer):
     viewer._toggle(c, "Noisy_GT")
     assert viewer._cell_checked(c, "Noisy_GT")
 
+
+# ── grid row/column title toggles ─────────────────────────────────────────────
+
+import types
+
+
+def _grid_click(viewer, xdata, ydata):
+    ev = types.SimpleNamespace(inaxes=viewer._grid.ax, x=10, y=10,
+                               xdata=xdata, ydata=ydata, dblclick=False)
+    viewer._grid._on_click(ev)
+
+
+def _row_checked(viewer, r):
+    v = VARIANTS[r]
+    return [c for c in range(len(COLUMNS)) if viewer._cell_checked(c, v)]
+
+
+def test_row_title_clears_then_sets_whole_row(viewer):
+    # GT (row 0) starts fully checked; a title click (x in the left margin,
+    # y over row 0) clears it, a second click sets every enabled cell again.
+    full = _row_checked(viewer, 0)
+    assert full == list(range(len(COLUMNS)))
+    _grid_click(viewer, -0.3, 0.5)
+    assert _row_checked(viewer, 0) == []
+    _grid_click(viewer, -0.3, 0.5)
+    assert _row_checked(viewer, 0) == full
+
+def test_column_title_toggles_enabled_cells(viewer):
+    # Column title band is just above the cells (y in [-1, 0)).
+    c = viewer._col_index("P1_tail", "3D")     # only GT enabled in this column
+    assert viewer._cell_checked(c, "GT")
+    _grid_click(viewer, c + 0.5, -0.35)
+    assert not viewer._cell_checked(c, "GT")
+    _grid_click(viewer, c + 0.5, -0.35)
+    assert viewer._cell_checked(c, "GT")
+
+def test_column_title_sets_all_variants(viewer):
+    # A 2D column has GT + Noisy_GT enabled; GT on, Noisy_GT off -> not all set,
+    # so the title click sets both.
+    c = viewer._col_index("P2_nose", "2D")
+    assert viewer._cell_checked(c, "GT") and not viewer._cell_checked(c, "Noisy_GT")
+    _grid_click(viewer, c + 0.5, -0.35)
+    assert viewer._cell_checked(c, "GT") and viewer._cell_checked(c, "Noisy_GT")
+
+def test_grid_corner_click_is_harmless(viewer):
+    before = dict(viewer.visible)
+    _grid_click(viewer, -0.3, -0.35)           # title/title corner -> nothing
+    assert viewer.visible == before
+
 # ── _col_index ────────────────────────────────────────────────────────────────
 
 def test_col_index_p1_3d(viewer):

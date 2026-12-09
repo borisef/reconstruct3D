@@ -244,7 +244,7 @@ NOISE_FACTOR = 1.5
 NOISE_PARAMS = {
     "2D":       {"default": 1.5,  "min": 0.5,   "max": 100.0, "unit": " px"},
     "Velocity": {"default": 2.0,  "min": 0.5,   "max": 45.0,  "unit": "°"},
-    "Range":    {"default": 10.0, "min": 1.0,   "max": 500.0, "unit": " m"},
+    "Range":    {"default": 0.0,  "min": 1.0,   "max": 500.0, "unit": " m"},
 }
 EDIT_HELP = ("mouse:  L-drag rotate   M-drag pan   scroll zoom   (camera)\n"
              "move GT:  ←→ X (wings)   ↑↓ Z (up/down)   "
@@ -384,10 +384,17 @@ class CheckGrid:
         is_enabled(col_index, variant) -> bool
         is_checked(col_index, variant) -> bool
         on_toggle(col_index, variant)       (called on a click of an enabled cell)
+        on_toggle_many(cells)               (optional; a list of (col, variant) to
+                                             flip in one batch -- used for row and
+                                             column title clicks so they re-render
+                                             once. Falls back to on_toggle.)
+
+    Clicking a column title toggles that whole column and a row title that whole
+    row: if every enabled cell is checked they all clear, otherwise they all set.
     """
 
     def __init__(self, ax, variants, row_labels, columns, groups,
-                 is_enabled, is_checked, on_toggle):
+                 is_enabled, is_checked, on_toggle, on_toggle_many=None):
         self.ax = ax
         self.variants = variants
         self.row_labels = row_labels
@@ -396,6 +403,7 @@ class CheckGrid:
         self.is_enabled = is_enabled
         self.is_checked = is_checked
         self.on_toggle = on_toggle
+        self.on_toggle_many = on_toggle_many
         self.ncols = len(columns)
         self.nrows = len(variants)
         ax.figure.canvas.mpl_connect("button_press_event", self._on_click)
@@ -438,11 +446,42 @@ class CheckGrid:
             self.ax.add_patch(Rectangle((x - i, y - i), 2 * i, 2 * i,
                                         facecolor="#1f77b4", edgecolor="none"))
 
+    def _apply(self, flip):
+        """Flip a list of (col, variant) cells and refresh the grid once."""
+        if not flip:
+            return
+        if self.on_toggle_many is not None:
+            self.on_toggle_many(flip)
+        else:
+            for c, v in flip:
+                self.on_toggle(c, v)
+        self.draw()
+        self.ax.figure.canvas.draw_idle()
+
+    def _toggle_cells(self, cells):
+        """Smart-toggle enabled ``cells``: clear all if all set, else set all."""
+        cells = [(c, v) for c, v in cells if self.is_enabled(c, v)]
+        if not cells:
+            return
+        target = not all(self.is_checked(c, v) for c, v in cells)
+        self._apply([(c, v) for c, v in cells
+                     if self.is_checked(c, v) != target])
+
     def _on_click(self, event):
-        if event.inaxes is not self.ax or event.xdata is None:
+        if event.inaxes is not self.ax or event.xdata is None \
+                or event.ydata is None:
             return
         c = int(np.floor(event.xdata))
         r = int(np.floor(event.ydata))
+        # Column title band (just above the cells) -> toggle the whole column.
+        if r == -1 and 0 <= c < self.ncols:
+            self._toggle_cells([(c, v) for v in self.variants])
+            return
+        # Row title band (left of the cells) -> toggle the whole row.
+        if c == -1 and 0 <= r < self.nrows:
+            self._toggle_cells([(cc, self.variants[r])
+                                for cc in range(self.ncols)])
+            return
         if 0 <= c < self.ncols and 0 <= r < self.nrows:
             v = self.variants[r]
             if self.is_enabled(c, v):
@@ -525,6 +564,7 @@ class AircraftViewer:
         self.view = "2D"
         self.show_legends = True
         self.show_local_axes = True
+        self.show_weights = False   # ShowWeights checkbox: overlay weights in 2D
         self.visible = {}
         self._undo_stack = []      # GT snapshots for the Change-GT view
         self._edit_anchor = None   # frozen virtual-scene anchor (edit view)
@@ -542,6 +582,8 @@ class AircraftViewer:
         # remembered last choice (prefs file), so a Set-Algo-Params choice
         # sticks across runs.
         self.algo_params = self._startup_algo_params()
+        # Weight parameters (Set Weights form), same priority chain as algo params.
+        self.weight_params = self._startup_weight_params()
         self._refresh_corrected_velocity()  # populate the live Computed velocity
         self._init_visibility()
 
@@ -556,6 +598,8 @@ class AircraftViewer:
         self._ax_sc2d = None        # scenario-results stacked axes (built lazily
         self._ax_sc3d = None        # in build_figure)
         self._ax_scang = None
+        self._scn_xlim = None       # scenario-results x-zoom (frames); None=full
+        self._scn_press = None      # (pixel_x, data_x, axes) of a scenario press
 
     @staticmethod
     def _default_path():
@@ -588,12 +632,18 @@ class AircraftViewer:
             return {}
 
     def _save_prefs(self):
-        """Persist the current algorithm parameters as the remembered choice."""
+        """Persist the current algorithm + weight parameters (remembered choice).
+
+        Weight params are stored under the reserved ``_weight_params`` key, which
+        ``_startup_algo_params`` ignores (it only picks algo-param keys).
+        """
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self._prefs_path)),
                         exist_ok=True)
+            data = dict(self.algo_params)
+            data["_weight_params"] = dict(getattr(self, "weight_params", {}))
             with open(self._prefs_path, "w") as fh:
-                json.dump(self.algo_params, fh, indent=2)
+                json.dump(data, fh, indent=2)
         except Exception:  # pragma: no cover - best-effort persistence
             pass
 
@@ -613,6 +663,17 @@ class AircraftViewer:
             return algo.algo_params(override=p)   # validates values
         except ValueError:                        # corrupt pref value
             return dict(algo.DEFAULT_ALGO_PARAMS)
+
+    def _startup_weight_params(self):
+        """Effective weight params at load: defaults < doc block < remembered."""
+        p = dict(algo.DEFAULT_WEIGHT_PARAMS)
+        prefs = self._load_prefs().get("_weight_params") or {}
+        for layer in (self.doc.get("Weight_parameters") or {}, prefs):
+            p.update({k: v for k, v in layer.items() if k in p})
+        try:
+            return algo.weight_params(override=p)
+        except ValueError:
+            return dict(algo.DEFAULT_WEIGHT_PARAMS)
 
     # --------------------------------------------------------- visibility #
     def _init_visibility(self):
@@ -649,6 +710,17 @@ class AircraftViewer:
 
     def _toggle(self, c, variant):
         self.visible[(c, variant)] = not self.visible.get((c, variant))
+        self.render()
+        self.fig.canvas.draw_idle()
+
+    def _toggle_many(self, cells):
+        """Flip several (col, variant) cells at once, then render once.
+
+        Used by the grid's row/column title clicks so a whole row or column
+        toggles with a single redraw.
+        """
+        for c, variant in cells:
+            self.visible[(c, variant)] = not self.visible.get((c, variant))
         self.render()
         self.fig.canvas.draw_idle()
 
@@ -778,6 +850,10 @@ class AircraftViewer:
                                        if k != "q"]
         self.fig.canvas.mpl_connect("key_press_event", self._on_key)
         self.fig.canvas.mpl_connect("scroll_event", self._on_scroll)
+        # Scenario-results interaction: drag=zoom X, click=go to frame,
+        # double-click=reset to the full view.
+        self.fig.canvas.mpl_connect("button_press_event", self._on_scn_press)
+        self.fig.canvas.mpl_connect("button_release_event", self._on_scn_release)
 
         self._build_controls()
         self.render()
@@ -791,7 +867,8 @@ class AircraftViewer:
         self._grid = CheckGrid(ax_grid, VARIANTS, row_labels, COLUMNS, GROUPS,
                                is_enabled=self._cell_enabled,
                                is_checked=self._cell_checked,
-                               on_toggle=self._toggle)
+                               on_toggle=self._toggle,
+                               on_toggle_many=self._toggle_many)
 
         ax_leg = self.fig.add_axes([0.015, 0.535, 0.16, 0.085])
         self._leg_check = CheckButtons(
@@ -831,16 +908,24 @@ class AircraftViewer:
             lbl.set_fontsize(8)
         self._noise_radio.on_clicked(self._on_noise_target)
 
-        # Set Algo Params: standalone, to the right of the Noise-target radio.
-        ax_prm = self.fig.add_axes([0.182, 0.325, 0.081, 0.048])
+        # Set Algo Params / Set Weights: stacked to the right of the Noise-target
+        # radio, with the ShowWeights checkbox beside Set Weights.
+        ax_prm = self.fig.add_axes([0.182, 0.388, 0.081, 0.048])
         self._btn_params = Button(ax_prm, "Set Algo Params")
         self._btn_params.on_clicked(self._on_set_params)
 
-        # Set Weights: directly under Set Algo Params (not implemented yet --
-        # per-keypoint confidence weights for "joint constrained").
-        ax_wts = self.fig.add_axes([0.182, 0.273, 0.081, 0.048])
+        ax_wts = self.fig.add_axes([0.182, 0.336, 0.081, 0.048])
         self._btn_weights = Button(ax_wts, "Set Weights")
         self._btn_weights.on_clicked(self._on_set_weights)
+
+        # ShowWeights: overlay per-keypoint weights in the 2D views.
+        ax_showw = self.fig.add_axes([0.267, 0.333, 0.093, 0.052])
+        ax_showw.set_facecolor("none")
+        self._showw_check = CheckButtons(ax_showw, ["ShowWeights"],
+                                         [self.show_weights])
+        for lbl in self._showw_check.labels:
+            lbl.set_fontsize(8)
+        self._showw_check.on_clicked(self._on_show_weights)
 
         for btn in (self._btn_load, self._btn_save, self._btn_solve,
                     self._btn_params, self._btn_weights, self._btn_noise_up,
@@ -989,6 +1074,7 @@ class AircraftViewer:
         scn["docs"] = docs
         self._scenario = scn
         self._frame_idx = 0
+        self._scn_xlim = None           # a new scenario opens at the full view
         self.algo_params = self._startup_algo_params()
         self.doc = docs[0]
         self._set_save_all_enabled(False)   # no solutions yet
@@ -1045,7 +1131,8 @@ class AircraftViewer:
         ok = fail = 0
         for i, d in enumerate(docs):
             try:
-                algo.solve_document(d, params=self.algo_params)
+                algo.solve_document(d, params=self.algo_params,
+                                    weights=self.weight_params)
                 ok += 1
             except Exception:           # a bad frame must not abort the batch
                 fail += 1
@@ -1276,7 +1363,8 @@ class AircraftViewer:
         (plus the Algorithm_parameters and Results blocks).
         """
         try:
-            algo.solve_document(self.doc, params=self.algo_params)
+            algo.solve_document(self.doc, params=self.algo_params,
+                                weights=self.weight_params)
             self._last_solve_source = \
                 "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
             self._sync_visibility()
@@ -1318,17 +1406,145 @@ class AircraftViewer:
         self.fig.canvas.draw_idle()
 
     def _on_set_weights(self, _event):
-        """Set Weights button: per-keypoint confidence weights (not implemented).
+        """Set Weights button: pop the weight form, keep the result."""
+        params = self._ask_weight_params()
+        if params is None:          # cancelled (or Tk unavailable)
+            return
+        self.weight_params = algo.weight_params(override=params)
+        self._set_save_all_enabled(False)   # stale any stored all-frames solution
+        self.doc["Weight_parameters"] = dict(self.weight_params)
+        self._save_prefs()
+        self._status.set_text(self._status_text()
+                              + f"  [weights: {self._weights_text()}]")
+        self.render()
+        self.fig.canvas.draw_idle()
 
-        The "joint constrained" solver accepts per-point detector confidence
-        scores (paper Part III); wiring them to a form is still to do, so the
-        solve currently runs with equal weights (scores = 1).
+    def _on_show_weights(self, _label):
+        """ShowWeights checkbox: overlay per-keypoint weights in the 2D views."""
+        self.show_weights = not self.show_weights
+        self.render()
+
+    def _weight_source(self):
+        """Variant the weights derive from (matches the solve input)."""
+        return "Noisy_GT" if self.algo_params.get("input_noisy", True) else "GT"
+
+    def _weights_text(self):
+        w = self.weight_params
+        if w["disable_weights"]:
+            return "disabled (all = 1)"
+        return (f"{w['error2weight_relation']}, "
+                f"[{w['min_weight']:g}, {w['max_weight']:g}], "
+                f"p_rand={w['probability_random_weight']:g}")
+
+    def _draw_weights_2d(self, ax):
+        """Overlay each keypoint's confidence weight on a 2D pixel view."""
+        if not self.show_weights:
+            return
+        wdict = algo.compute_weights(self.doc, self.weight_params,
+                                     self._weight_source())
+        if wdict is None:
+            ax.text(0.99, 0.985, "weights: disabled", transform=ax.transAxes,
+                    ha="right", va="top", fontsize=8, color="#888888")
+            return
+        for el in KEYPOINTS:
+            p = self.point2d(el, self._weight_source())
+            if p is None:
+                p = self.point2d(el, "GT")
+            if p is None:
+                continue
+            ax.annotate(f"w={wdict[ELEMENT_2D[el]]:.2f}", xy=(p[0], p[1]),
+                        xytext=(6, 6), textcoords="offset points", fontsize=8,
+                        fontweight="bold", color=POINT_COLORS[el], zorder=6)
+
+    def _ask_weight_params(self):
+        """Modal weight-parameters form; returns a params dict or None.
+
+        Fields: a Use/Disable radio (Disable sets every weight to 1), minWeight,
+        maxWeight, probability_random_weight, and the error2weight_relation combo
+        (linear / pow2 / sqrt). Opens pre-filled with the current weight params.
         """
-        self._show_info(
-            "Set Weights",
-            "Per-keypoint confidence weights are not implemented yet.\n\n"
-            "The 'joint constrained' solver currently runs with equal weights "
-            "(scores = 1 for all four keypoints).")
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            from tkinter import messagebox
+        except Exception:
+            return None
+
+        parent = getattr(tk, "_default_root", None)
+        try:
+            win = tk.Toplevel(parent) if parent is not None else tk.Tk()
+        except Exception:
+            return None
+
+        cur = self.weight_params
+        win.title("Weight parameters")
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=12)
+        frm.grid()
+
+        disable = tk.BooleanVar(win, bool(cur["disable_weights"]))
+        ttk.Label(frm, text="Weights:").grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(frm, text="Use weights", variable=disable,
+                        value=False).grid(row=0, column=1, sticky="w")
+        ttk.Radiobutton(frm, text="Disable (all = 1)", variable=disable,
+                        value=True).grid(row=1, column=1, sticky="w")
+
+        entries = {}
+        fields = [("min_weight", "minWeight"),
+                  ("max_weight", "maxWeight"),
+                  ("probability_random_weight", "probability_random_weight")]
+        for i, (key, label) in enumerate(fields):
+            r = 2 + i
+            ttk.Label(frm, text=label).grid(row=r, column=0, sticky="w",
+                                            pady=(6, 0))
+            var = tk.StringVar(win, f"{cur[key]:g}")
+            ttk.Entry(frm, textvariable=var, width=10) \
+                .grid(row=r, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+            entries[key] = var
+
+        rrel = 2 + len(fields)
+        ttk.Label(frm, text="error2weight_relation") \
+            .grid(row=rrel, column=0, sticky="w", pady=(6, 0))
+        rel = ttk.Combobox(frm, state="readonly",
+                           values=algo.WEIGHT_RELATION_OPTIONS, width=10)
+        rel.grid(row=rrel, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        rel.set(cur["error2weight_relation"])
+
+        result = {}
+
+        def _ok():
+            params = {"disable_weights": bool(disable.get()),
+                      "error2weight_relation": rel.get()}
+            for key, var in entries.items():
+                params[key] = var.get().strip()
+            try:
+                algo.weight_params(override=params)      # validate before close
+            except ValueError as exc:
+                messagebox.showerror("Invalid parameter", str(exc), parent=win)
+                return
+            result["params"] = params
+            win.destroy()
+
+        ttk.Button(frm, text="OK", command=_ok) \
+            .grid(row=rrel + 1, column=0, pady=(12, 0))
+        ttk.Button(frm, text="Cancel", command=win.destroy) \
+            .grid(row=rrel + 1, column=1, pady=(12, 0))
+
+        try:
+            if parent is not None:
+                win.transient(parent)
+            win.grab_set()
+            if parent is not None:
+                win.wait_window()
+            else:
+                win.mainloop()
+        except Exception:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            return None
+        return result.get("params")
 
     # --------------------------------------------------- rejection verdict #
     def _update_reject_banner(self):
@@ -1761,6 +1977,7 @@ class AircraftViewer:
         self._draw_segment_arrow(["P3_left_wing", "P4_right_wing"], WING_ARROW)
         self._draw_fin_2d()
         self._draw_velocity_arrow()
+        self._draw_weights_2d(self.ax)
         if self.show_legends:
             self._draw_legends()
 
@@ -1920,6 +2137,7 @@ class AircraftViewer:
             ax.text(0.99, 0.02, "no Computed data — press Solve",
                     transform=ax.transAxes, ha="right", fontsize=9,
                     color="#aa3333")
+        self._draw_weights_2d(ax)
         if self.show_legends:
             self._draw_legends()
 
@@ -1962,6 +2180,50 @@ class AircraftViewer:
         out = {k: np.array(v) for k, v in cols.items()}
         out["has_verdict"] = has_verdict
         return out
+
+    # ----------------------------------- scenario-results interaction #
+    def _scn_axes(self):
+        return (self._ax_sc2d, self._ax_sc3d, self._ax_scang)
+
+    def _on_scn_press(self, event):
+        """Scenario-results: start a drag/click, or reset on double-click."""
+        if self.view != "scenario_results" or self._scenario is None:
+            return
+        if event.inaxes not in self._scn_axes():
+            return
+        if event.dblclick:                       # reset to the full default view
+            self._scn_xlim = None
+            self._scn_press = None
+            self.render()
+            self.fig.canvas.draw_idle()
+            return
+        self._scn_press = (event.x, event.xdata, event.inaxes)
+
+    def _on_scn_release(self, event):
+        """Scenario-results: short move = go to nearest frame; drag = zoom X."""
+        if self._scn_press is None:
+            return
+        px0, x0, ax0 = self._scn_press
+        self._scn_press = None
+        if self.view != "scenario_results" or self._scenario is None \
+                or x0 is None:
+            return
+        n = self._scenario["n"]
+        if abs(event.x - px0) < 5:               # a click: go to nearest frame
+            self._frame_idx = int(min(max(round(x0), 0), n - 1))
+            self._apply_scenario_frame()
+            return
+        # a drag: zoom into the swept X (frame) range
+        if event.xdata is not None and event.inaxes in self._scn_axes():
+            x1 = event.xdata
+        else:                                    # released off-axis: invert pixel
+            x1 = ax0.transData.inverted().transform((event.x, event.y))[0]
+        lo, hi = sorted((x0, x1))
+        if hi - lo < 1.0:                        # too small to be a zoom
+            return
+        self._scn_xlim = (lo, hi)
+        self.render()
+        self.fig.canvas.draw_idle()
 
     def _mark_rejected_frames(self, ax, frames, reject, yvals, label=False):
         """Overlay "joint constrained" rejected frames on a scenario subplot.
@@ -2009,7 +2271,9 @@ class AircraftViewer:
         self._mark_rejected_frames(ax2d, frames, s["reject"], s["e2d_c"],
                                    label=True)
         ax2d.set_ylabel("2D error (px)")
-        ax2d.set_title("Scenario results — mean error per frame")
+        ax2d.set_title("Scenario results — mean error per frame   "
+                       "(drag: zoom · click: go to frame · double-click: reset)",
+                       fontsize=10)
         ax2d.grid(True, linestyle=":", alpha=0.4)
         ax2d.legend(loc="upper right", fontsize=8)
         ax2d.tick_params(labelbottom=False)
@@ -2054,6 +2318,29 @@ class AircraftViewer:
                   ha="left", fontsize=8, family="monospace", color="#222222",
                   bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
                             edgecolor="#888888", alpha=0.9))
+
+        # Current-frame marker (click selects it) across all three plots.
+        for a in (ax2d, ax3d, axang):
+            a.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
+                      alpha=0.6, zorder=4)
+
+        # Apply the drag-zoom X range, rescaling each Y to the visible window.
+        if self._scn_xlim is not None:
+            lo, hi = self._scn_xlim
+            m = (frames >= lo) & (frames <= hi)
+
+            def _yfit(a, *series):
+                a.set_xlim(lo, hi)
+                vals = np.concatenate([np.asarray(sr, float)[m] for sr in series]) \
+                    if m.any() else np.array([])
+                vals = vals[np.isfinite(vals)]
+                if vals.size:
+                    pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
+                    a.set_ylim(vals.min() - pad, vals.max() + pad)
+
+            _yfit(ax2d, s["e2d_c"], s["e2d_n"])
+            _yfit(ax3d, s["e3d"])
+            _yfit(axang, s["body_angle"], s["roll"])
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).
