@@ -76,21 +76,23 @@ WING_SPAN = 40.0      # L2 (m)
 RANGE_D = 2000.0      # nominal range to the body centre (m)
 
 # Filter configurations compared (merged over trajectory_filter defaults).
+def _kal(q):
+    return {"name": f"kalman q={q:g}", "method": "kalman",
+            "process_noise_pos": q, "process_noise_ang": q}
+
+
+def _poly(w, d):
+    return {"name": f"poly w{w} d{d}", "method": "poly",
+            "window_size": w, "poly_degree": d}
+
+
+# A broad sweep: Kalman at a range of process-noise (smoothing strength) and
+# polynomials at a range of window/degree. Kalman q small = heavy smoothing,
+# large = tracks the measurement; poly wider window = heavier smoothing.
 DEFAULT_CONFIGS = [
-    {"name": "kalman q=0.1", "method": "kalman",
-     "process_noise_pos": 0.1, "process_noise_ang": 0.1},
-    {"name": "kalman q=1",   "method": "kalman",
-     "process_noise_pos": 1.0, "process_noise_ang": 1.0},
-    {"name": "kalman q=10",  "method": "kalman",
-     "process_noise_pos": 10.0, "process_noise_ang": 10.0},
-    {"name": "poly w5 d2",   "method": "poly", "window_size": 5,
-     "poly_degree": 2},
-    {"name": "poly w9 d2",   "method": "poly", "window_size": 9,
-     "poly_degree": 2},
-    {"name": "poly w15 d2",  "method": "poly", "window_size": 15,
-     "poly_degree": 2},
-    {"name": "poly w7 d1",   "method": "poly", "window_size": 7,
-     "poly_degree": 1},
+    _kal(0.01), _kal(0.1), _kal(0.5), _kal(1.0), _kal(5.0), _kal(20.0),
+    _poly(5, 2), _poly(7, 2), _poly(9, 2), _poly(13, 2), _poly(21, 2),
+    _poly(5, 1), _poly(9, 1), _poly(9, 3),
 ]
 
 
@@ -230,31 +232,54 @@ def build_doc(cam, pts3d, V, D, sig_px, sig_vdeg, sig_range, rng):
 
 
 def build_scenario_docs(cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng,
-                        algo_name):
-    """Solve a whole synthetic scenario; mark dropped frames as rejected gaps.
+                        algo_name, weights=None):
+    """Solve a whole synthetic scenario; mark dropped/rejected frames as gaps.
 
-    Returns (docs, dropped) where ``dropped`` is the set of frame indices with no
-    Computed solution (randomly dropped, or a solve failure).
+    Each frame is solved with ``algo_name`` (and ``weights`` when given, e.g. the
+    "joint constrained" solver with confidence weights). A frame becomes a gap --
+    no Computed solution -- when it is randomly dropped (``dropout``), the solve
+    fails, or the "joint constrained" verdict rejects it. Returns (docs, dropped).
     """
     docs, dropped = [], set()
+    params = {"input_noisy": True, "head_tail_solution": algo_name}
     for i, (pts, V, D) in enumerate(frames):
         d = build_doc(copy.deepcopy(cam), pts, V, D,
                       sig_px, sig_vdeg, sig_range, rng)
         drop = rng.random() < dropout
         if not drop:
             try:
-                algo.solve_document(d, params={"input_noisy": True,
-                                               "head_tail_solution": algo_name})
+                algo.solve_document(d, params=params, weights=weights)
+                if (d.get("Rejection") or {}).get("reject"):
+                    drop = True             # solver's own reject verdict -> gap
             except Exception:
                 drop = True
         if drop:
             for k in aio.KEYPOINTS_3D:
                 d["Coordinates_3D"][k]["Computed"] = None
-            d["Rejection"] = {"reject": True, "hard_reasons": ["DROPPED"],
-                              "reasons": ["DROPPED"]}
+            if not (d.get("Rejection") or {}).get("reject"):
+                d["Rejection"] = {"reject": True, "hard_reasons": ["DROPPED"],
+                                  "reasons": ["DROPPED"]}
             dropped.add(i)
         docs.append(d)
     return docs, dropped
+
+
+def noisy_baseline_2d(docs):
+    """Per-frame mean pixel error of the Noisy_GT keypoints vs GT (the baseline
+    the filtered reprojection is compared against)."""
+    n = len(docs)
+    e2n = np.full(n, np.nan)
+    for i, d in enumerate(docs):
+        errs = []
+        for k in aio.KEYPOINTS_2D:
+            g = d["Coordinates_2D"][k]["GT"]
+            ny = d["Coordinates_2D"][k].get("Noisy_GT")
+            if g is not None and ny is not None:
+                errs.append(np.linalg.norm(np.array([ny["u"], ny["v"]])
+                                           - np.array([g["u"], g["v"]])))
+        if errs:
+            e2n[i] = float(np.mean(errs))
+    return e2n
 
 
 # --------------------------------------------------------------------------- #
@@ -305,18 +330,20 @@ def frame_error_series(docs, est_source):
 # Monte-Carlo run
 # --------------------------------------------------------------------------- #
 def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
-        algo_name, seed, scenario_dir=None, max_frames=0):
+        algo_name, seed, scenario_dir=None, max_frames=0, weights=None):
     """Accumulate before/after errors per configuration over ``trials`` runs.
 
-    Returns (acc, frame_demo) where ``acc[name]`` holds lists of per-trial means
-    (acc/gap 2D & 3D, before & after) and ``frame_demo`` is one trial's per-frame
-    series for the error-vs-frame figure.
+    ``acc[name]`` collects per-trial means (acc/gap 2D & 3D, before & after) plus
+    the per-trial "beats the noisy baseline" counts (``bn_filt``, ``bn_comp``) and
+    the accepted-frame count (``n_acc``). ``before_acc`` holds the common baseline
+    and ``frame_demo`` one trial's per-frame series for the error-vs-frame figure.
     """
     rng = np.random.default_rng(seed)
     cam = _camera()
-    keys = ("acc2_b", "acc2_a", "acc3_b", "acc3_a", "gap2_a", "gap3_a")
+    keys = ("acc2_b", "acc2_a", "acc3_b", "acc3_a", "gap2_a", "gap3_a",
+            "bn_filt", "bn_comp", "n_acc", "bn_all", "n_all")
     acc = {c["name"]: {k: [] for k in keys} for c in configs}
-    before_acc = {"acc2": [], "acc3": []}
+    before_acc = {"acc2": [], "acc3": [], "bn_comp": [], "n_acc": []}
     frame_demo = None
 
     scn_frames = None
@@ -333,28 +360,43 @@ def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
         if max_frames > 0:
             frames = frames[:max_frames]
         docs, dropped = build_scenario_docs(
-            cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng, algo_name)
+            cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng, algo_name,
+            weights=weights)
         kept = np.array([i for i in range(len(docs)) if i not in dropped])
         gaps = np.array(sorted(dropped), dtype=int)
         if kept.size == 0:
             continue
 
+        e2n = noisy_baseline_2d(docs)                 # noisy-vs-GT 2D baseline
         e2_b, e3_b = frame_error_series(docs, "Computed")
         before_acc["acc2"].append(np.nanmean(e2_b[kept]))
         before_acc["acc3"].append(np.nanmean(e3_b[kept]))
+        before_acc["bn_comp"].append(int(np.sum(e2_b[kept] < e2n[kept])))
+        before_acc["n_acc"].append(int(kept.size))
 
         best_name, best_e3 = None, np.inf
         per_cfg_after = {}
         for c in configs:
             tf.filter_scenario(docs, {k: v for k, v in c.items() if k != "name"})
             e2_a, e3_a = frame_error_series(docs, "Filtered")
-            acc[c["name"]]["acc2_b"].append(np.nanmean(e2_b[kept]))
-            acc[c["name"]]["acc2_a"].append(np.nanmean(e2_a[kept]))
-            acc[c["name"]]["acc3_b"].append(np.nanmean(e3_b[kept]))
-            acc[c["name"]]["acc3_a"].append(np.nanmean(e3_a[kept]))
+            a = acc[c["name"]]
+            a["acc2_b"].append(np.nanmean(e2_b[kept]))
+            a["acc2_a"].append(np.nanmean(e2_a[kept]))
+            a["acc3_b"].append(np.nanmean(e3_b[kept]))
+            a["acc3_a"].append(np.nanmean(e3_a[kept]))
+            # "filtered beats noisy": filtered reprojection error below the noisy
+            # baseline. Counted over ALL frames with a filtered estimate (incl.
+            # the filled rejected frames -- where the raw pipeline has nothing)
+            # as the headline, and over accepted frames for the GUI-matching view.
+            valid = np.isfinite(e2_a) & np.isfinite(e2n)
+            a["bn_all"].append(int(np.sum(e2_a[valid] < e2n[valid])))
+            a["n_all"].append(int(valid.sum()))
+            a["bn_filt"].append(int(np.sum(e2_a[kept] < e2n[kept])))
+            a["bn_comp"].append(int(np.sum(e2_b[kept] < e2n[kept])))
+            a["n_acc"].append(int(kept.size))
             if gaps.size:
-                acc[c["name"]]["gap2_a"].append(np.nanmean(e2_a[gaps]))
-                acc[c["name"]]["gap3_a"].append(np.nanmean(e3_a[gaps]))
+                a["gap2_a"].append(np.nanmean(e2_a[gaps]))
+                a["gap3_a"].append(np.nanmean(e3_a[gaps]))
             per_cfg_after[c["name"]] = (e2_a.copy(), e3_a.copy())
             m = np.nanmean(e3_a[kept])
             if m < best_e3:
@@ -409,10 +451,18 @@ def summarise(configs, acc, before_acc):
     rows = []
     for c in configs:
         a = acc[c["name"]]
+        n_acc = sum(a["n_acc"])
+        n_all = sum(a["n_all"])
         r = {"name": c["name"],
              "acc2_b": _stat(a["acc2_b"]), "acc2_a": _stat(a["acc2_a"]),
              "acc3_b": _stat(a["acc3_b"]), "acc3_a": _stat(a["acc3_a"]),
-             "gap2_a": _stat(a["gap2_a"]), "gap3_a": _stat(a["gap3_a"])}
+             "gap2_a": _stat(a["gap2_a"]), "gap3_a": _stat(a["gap3_a"]),
+             "n_acc": n_acc, "n_all": n_all,
+             "bn_filt": sum(a["bn_filt"]), "bn_comp": sum(a["bn_comp"]),
+             "bn_all": sum(a["bn_all"])}
+        r["bn_all_pct"] = 100.0 * r["bn_all"] / n_all if n_all else np.nan
+        r["bn_filt_pct"] = 100.0 * r["bn_filt"] / n_acc if n_acc else np.nan
+        r["bn_comp_pct"] = 100.0 * r["bn_comp"] / n_acc if n_acc else np.nan
         r["impr2"] = _impr(r["acc2_b"], r["acc2_a"])
         r["impr3"] = _impr(r["acc3_b"], r["acc3_a"])
         rows.append(r)
@@ -423,21 +473,32 @@ def print_report(rows, trials, sig_px, sig_vdeg, dropout):
     print(f"\nTrajectory-filter performance — {trials} trajectories; "
           f"noise 2D {sig_px:.1f} px, velocity {sig_vdeg:.1f}°, "
           f"dropout {dropout:.0%}.")
-    print("Error = mean keypoint error vs GT. 'acc' = accepted frames "
-          "(smoothing), 'gap' = dropped frames (prediction).\n")
-    print(f"  {'config':<12} | {'2D before':>9} {'2D after':>9} {'Δ2D%':>6} "
-          f"| {'3D before':>9} {'3D after':>9} {'Δ3D%':>6} "
-          f"| {'gap 2D':>7} {'gap 3D':>7}")
-    print("  " + "-" * 92)
+    print("Error = mean keypoint error vs GT. 'beatN' = ALL frames (incl. filled "
+          "gaps) whose filtered 2D error < the noisy baseline.\n")
+    print(f"  {'config':<12} | {'2D aft':>7} {'Δ2D%':>6} | {'3D aft':>7} "
+          f"{'Δ3D%':>6} | {'beatN%':>7} {'beatN#':>8} | {'gap3D':>7}")
+    print("  " + "-" * 78)
     for r in rows:
-        print(f"  {r['name']:<12} | {r['acc2_b']:9.2f} {r['acc2_a']:9.2f} "
-              f"{r['impr2']:6.1f} | {r['acc3_b']:9.2f} {r['acc3_a']:9.2f} "
-              f"{r['impr3']:6.1f} | {r['gap2_a']:7.2f} {r['gap3_a']:7.3f}")
-    best = max((r for r in rows if np.isfinite(r["impr3"])),
-               key=lambda r: r["impr3"], default=None)
-    if best:
-        print(f"\n  best 3D improvement: {best['name']} "
-              f"({best['impr3']:.1f}% on accepted frames)\n")
+        print(f"  {r['name']:<12} | {r['acc2_a']:7.2f} {r['impr2']:6.1f} | "
+              f"{r['acc3_a']:7.2f} {r['impr3']:6.1f} | {r['bn_all_pct']:7.1f} "
+              f"{r['bn_all']:8d} | {r['gap3_a']:7.3f}")
+    if rows:
+        bn0 = rows[0]
+        print(f"\n  baseline: Computed (no filter) beats noise on "
+              f"{bn0['bn_comp']}/{bn0['n_acc']} = {bn0['bn_comp_pct']:.1f}% "
+              f"of accepted frames; 3D before = {bn0['acc3_b']:.3f} m "
+              f"({bn0['n_all'] - bn0['n_acc']} gap frames the raw pipeline "
+              f"leaves empty).")
+    best_bn = max((r for r in rows if np.isfinite(r["bn_all_pct"])),
+                  key=lambda r: r["bn_all"], default=None)
+    best_3d = min((r for r in rows if np.isfinite(r["acc3_a"])),
+                  key=lambda r: r["acc3_a"], default=None)
+    if best_bn:
+        print(f"  (1) max filtered-beats-noise: {best_bn['name']} "
+              f"({best_bn['bn_all_pct']:.1f}%, {best_bn['bn_all']} frames)")
+    if best_3d:
+        print(f"  (2) min mean 3D error:        {best_3d['name']} "
+              f"({best_3d['acc3_a']:.3f} m, Δ{best_3d['impr3']:.1f}%)\n")
 
 
 def write_csv(rows, trials, sig_px, sig_vdeg, sig_range, dropout, path):
@@ -445,15 +506,21 @@ def write_csv(rows, trials, sig_px, sig_vdeg, sig_range, dropout, path):
     with open(path, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["config", "trials", "noise_px", "noise_vdeg", "noise_range_m",
-                    "dropout",
+                    "dropout", "accepted_frames",
                     "acc_2d_before_px", "acc_2d_after_px", "improve_2d_pct",
                     "acc_3d_before_m", "acc_3d_after_m", "improve_3d_pct",
+                    "all_frames", "filt_beats_noise_all",
+                    "filt_beats_noise_all_pct",
+                    "filt_beats_noise_acc", "comp_beats_noise_acc",
                     "gap_2d_after_px", "gap_3d_after_m"])
         for r in rows:
             w.writerow([r["name"], trials, sig_px, sig_vdeg, sig_range, dropout,
+                        r["n_acc"],
                         f"{r['acc2_b']:.4f}", f"{r['acc2_a']:.4f}",
                         f"{r['impr2']:.2f}", f"{r['acc3_b']:.4f}",
                         f"{r['acc3_a']:.4f}", f"{r['impr3']:.2f}",
+                        r["n_all"], r["bn_all"], f"{r['bn_all_pct']:.2f}",
+                        r["bn_filt"], r["bn_comp"],
                         f"{r['gap2_a']:.4f}", f"{r['gap3_a']:.4f}"])
     print(f"Wrote {path}")
 
@@ -534,8 +601,15 @@ def main():
                    help="range noise (metres)")
     p.add_argument("--dropout", type=float, default=0.1,
                    help="fraction of frames dropped (simulated rejections)")
-    p.add_argument("--algo", default="#1",
-                   help="head/tail solver used for the per-frame solve")
+    p.add_argument("--algo", default=None,
+                   help="head/tail solver used for the per-frame solve (e.g. "
+                        "'#1', 'Joint with wings', 'joint constrained'); "
+                        "defaults to 'joint constrained' with --weights, else '#1'")
+    p.add_argument("--weights", type=float, nargs=2, metavar=("MIN", "MAX"),
+                   default=None,
+                   help="enable 'joint constrained' confidence weights in "
+                        "[MIN, MAX] (e.g. --weights 0.5 1.0); forces --algo "
+                        "'joint constrained' unless --algo is given")
     p.add_argument("--scenario", default=None,
                    help="use a real scenario folder (e.g. inputs/TEST4) instead "
                         "of synthetic trajectories; --trials re-noises it")
@@ -546,10 +620,19 @@ def main():
                    help="output directory")
     args = p.parse_args()
 
+    weights = None
+    if args.weights is not None:
+        weights = {"disable_weights": False, "min_weight": args.weights[0],
+                   "max_weight": args.weights[1]}
+    algo_name = args.algo or ("joint constrained" if weights else "#1")
+    print(f"Solver: {algo_name!r}"
+          + (f", weights [{args.weights[0]:g}, {args.weights[1]:g}]"
+             if weights else ""))
+
     acc, before_acc, demo = run(
         DEFAULT_CONFIGS, args.trials, args.frames, args.noise_px,
-        args.noise_vdeg, args.noise_range, args.dropout, args.algo, args.seed,
-        scenario_dir=args.scenario, max_frames=args.max_frames)
+        args.noise_vdeg, args.noise_range, args.dropout, algo_name, args.seed,
+        scenario_dir=args.scenario, max_frames=args.max_frames, weights=weights)
     rows = summarise(DEFAULT_CONFIGS, acc, before_acc)
     print_report(rows, args.trials, args.noise_px, args.noise_vdeg, args.dropout)
     write_csv(rows, args.trials, args.noise_px, args.noise_vdeg, args.noise_range,

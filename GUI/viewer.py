@@ -99,7 +99,13 @@ ELEMENT_2D = {
 KEYPOINTS = list(ELEMENT_2D)
 
 VARIANTS = aio.VARIANTS  # ["GT", "Noisy_GT", "Computed"]
-VARIANT_SHORT = {"GT": "GT", "Noisy_GT": "N_GT", "Computed": "Cmp"}
+# Pseudo-variant: the temporal filter's result (doc["Filtered"]), not a stored
+# Coordinates_* block. Shown alongside the three real variants in the grid and
+# the views, but has no velocity/range (only reprojected keypoints + pose).
+FILT = "FiltCmp"
+DISPLAY_VARIANTS = VARIANTS + [FILT]      # grid rows / render order
+VARIANT_SHORT = {"GT": "GT", "Noisy_GT": "N_GT", "Computed": "Cmp",
+                 "FiltCmp": "Filt"}
 
 # Control-grid columns: (key, kind, short label).
 COLUMNS = (
@@ -121,6 +127,7 @@ VARIANT_MARKERS = {
     "GT":       {"marker": "o", "filled": True},
     "Noisy_GT": {"marker": "o", "filled": False},
     "Computed": {"marker": "D", "filled": True},
+    "FiltCmp":  {"marker": "D", "filled": False},   # hollow diamond
 }
 
 BODY_ARROW = "red"      # tail -> nose
@@ -132,10 +139,12 @@ VEL_ARROW = "green"     # velocity direction
 FIN_FRACTION = 0.20
 
 VIEW_OPTIONS = ["2D", "Pinhole (scheme)", "3D interactive", "3D results",
-                "2D results", "Scenario results", "Change GT"]
+                "2D results", "Scenario results", "Scenario: Dimensions",
+                "Change GT"]
 VIEW_KEY = {"2D": "2D", "Pinhole (scheme)": "pinhole", "3D interactive": "3d",
             "3D results": "results", "2D results": "results2d",
-            "Scenario results": "scenario_results", "Change GT": "edit"}
+            "Scenario results": "scenario_results",
+            "Scenario: Dimensions": "scenario_dims", "Change GT": "edit"}
 
 # ----- Pinhole-scheme geometry (view b) ------------------------------------ #
 # The real configuration (narrow FOV, small aircraft, huge range) cannot be
@@ -695,18 +704,38 @@ class AircraftViewer:
         """Default: GT checked wherever the field exists; everything else off."""
         self.visible = {}
         for c, (_k, _kind, _lbl) in enumerate(COLUMNS):
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 self.visible[(c, v)] = (v == "GT") and self._cell_enabled(c, v)
 
     def _sync_visibility(self):
         """After load/solve: drop any selection whose field became null."""
         for c, (_k, _kind, _lbl) in enumerate(COLUMNS):
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if self.visible.get((c, v)) and not self._cell_enabled(c, v):
                     self.visible[(c, v)] = False
 
+    def _auto_show_variant(self, variant):
+        """Check ``variant``'s keypoint cells wherever it now has data.
+
+        Called after a solve (Computed) or Filter All (FiltCmp) so the fresh
+        result is visible at once; the user can still uncheck it in the grid.
+        """
+        for c, (_k, kind, _lbl) in enumerate(COLUMNS):
+            if kind in ("2D", "3D") and self._cell_enabled(c, variant):
+                self.visible[(c, variant)] = True
+
     def _cell_enabled(self, c, variant):
         key, kind, _lbl = COLUMNS[c]
+        if variant == FILT:
+            # FiltCmp lives in doc["Filtered"] (keypoints only; no vel/range).
+            fb = self.doc.get("Filtered")
+            if fb is None:
+                return False
+            if kind == "2D":
+                return fb["coords_2d"].get(ELEMENT_2D[key]) is not None
+            if kind == "3D" and key in ELEMENT_2D:
+                return fb["coords_3d"].get(key) is not None
+            return False
         if kind == "2D":
             return self.doc["Coordinates_2D"][ELEMENT_2D[key]][variant] is not None
         if kind == "3D" and key in ELEMENT_2D:
@@ -750,16 +779,26 @@ class AircraftViewer:
 
     # --------------------------------------------------------------- data #
     def point2d(self, element, variant):
+        if variant == FILT:
+            fb = self.doc.get("Filtered")
+            px = None if fb is None else fb["coords_2d"].get(ELEMENT_2D[element])
+            return None if px is None else np.array([px[0], px[1]], dtype=float)
         entry = self.doc["Coordinates_2D"][ELEMENT_2D[element]][variant]
         return None if entry is None else np.array([entry["u"], entry["v"]])
 
     def point3d(self, element, variant):
+        if variant == FILT:
+            fb = self.doc.get("Filtered")
+            P = None if fb is None else fb["coords_3d"].get(element)
+            return None if P is None else np.array(P, dtype=float)
         # .get(): 3D keypoints carry no Noisy_GT key (see aio.VARIANTS_3D)
         entry = self.doc["Coordinates_3D"][element].get(variant)
         return None if entry is None else \
             np.array([entry["X"], entry["Y"], entry["Z"]])
 
     def velocity(self, variant):
+        if variant == FILT:             # no filtered velocity
+            return None
         entry = self.doc["Velocity_vector_3D"][variant]
         return None if entry is None else \
             np.array([entry["V_x"], entry["V_y"], entry["V_z"]])
@@ -878,8 +917,11 @@ class AircraftViewer:
         self.fig.text(0.012, 0.947, "Show  (variant × element)", fontsize=10,
                       fontweight="bold")
         ax_grid = self.fig.add_axes([0.012, 0.63, 0.25, 0.305])
-        row_labels = [VARIANT_SHORT[v] for v in VARIANTS]
-        self._grid = CheckGrid(ax_grid, VARIANTS, row_labels, COLUMNS, GROUPS,
+        # Four variant rows (GT/Noisy/Computed/FiltCmp) in the same axes box, so
+        # CheckGrid auto-scales the cells smaller to keep the panel's footprint.
+        row_labels = [VARIANT_SHORT[v] for v in DISPLAY_VARIANTS]
+        self._grid = CheckGrid(ax_grid, DISPLAY_VARIANTS, row_labels, COLUMNS,
+                               GROUPS,
                                is_enabled=self._cell_enabled,
                                is_checked=self._cell_checked,
                                on_toggle=self._toggle,
@@ -1171,6 +1213,7 @@ class AircraftViewer:
         self._last_solve_source = \
             "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
         self._sync_visibility()
+        self._auto_show_variant("Computed")     # show the fresh solutions
         # Save All is only allowed once EVERY frame has a solution.
         self._set_save_all_enabled(fail == 0 and n > 0)
         self._status.set_text(
@@ -1443,6 +1486,7 @@ class AircraftViewer:
             self._last_solve_source = \
                 "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
             self._sync_visibility()
+            self._auto_show_variant("Computed")     # show the fresh solution
             rej = self.doc.get("Rejection")
             mark = ""
             if rej and rej.get("reject"):
@@ -1542,6 +1586,8 @@ class AircraftViewer:
             self.fig.canvas.draw_idle()
             return
         self._scenario["filtered"] = True
+        # Show the FiltCmp row at once (the user can uncheck it in the grid).
+        self._auto_show_variant(FILT)
         n = len(res)
         filled = sum(1 for b in res if b and b["source"] == "predicted")
         got = sum(1 for b in res if b is not None)
@@ -1549,6 +1595,7 @@ class AircraftViewer:
             self._status_text()
             + f"  [filtered: {got}/{n}, {filled} predicted; "
             + f"{self._filter_params_text()}]")
+        self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
 
@@ -1673,34 +1720,6 @@ class AircraftViewer:
                 pass
             return None
         return result.get("params")
-
-    def _draw_filtered_2d(self, ax):
-        """Overlay this frame's temporally-filtered keypoints on a 2D view.
-
-        Drawn (after Filter All) as black hollow diamonds joined by the filtered
-        body/wing segments. A rejected frame -- which has no Computed solution --
-        still shows a filtered (predicted) aircraft here, which is the whole
-        point of the gap-filling; the title tag flags measured vs predicted.
-        """
-        fb = self.doc.get("Filtered")
-        if fb is None:
-            return
-        pts = {}
-        for el in KEYPOINTS:
-            px = fb["coords_2d"].get(ELEMENT_2D[el])
-            if px is not None:
-                pts[el] = np.asarray(px, dtype=float)
-                ax.plot(px[0], px[1], linestyle="none", marker="D",
-                        markersize=8, markeredgecolor="black",
-                        markerfacecolor="none", markeredgewidth=1.4, zorder=5)
-        for a, b in (("P1_tail", "P2_nose"), ("P3_left_wing", "P4_right_wing")):
-            if a in pts and b in pts:
-                ax.plot([pts[a][0], pts[b][0]], [pts[a][1], pts[b][1]],
-                        color="black", lw=1.0, ls="--", alpha=0.7, zorder=4)
-        tag = "filtered (predicted)" if fb["source"] == "predicted" \
-            else "filtered"
-        ax.text(0.01, 0.985, tag, transform=ax.transAxes, ha="left", va="top",
-                fontsize=9, fontweight="bold", color="black")
 
     def _ask_filter_params(self):
         """Modal trajectory-filter form; returns a params dict or None.
@@ -2186,6 +2205,11 @@ class AircraftViewer:
             self.ax3d.set_visible(False)
             self._render_scenario_results()
             return
+        if self.view == "scenario_dims":
+            self.ax.set_visible(False)
+            self.ax3d.set_visible(False)
+            self._render_scenario_dims()
+            return
         if self.view in ("3d", "edit", "results"):
             self.ax.set_visible(False)
             self.ax3d.set_visible(True)
@@ -2227,7 +2251,7 @@ class AircraftViewer:
 
         for el in KEYPOINTS:
             color = POINT_COLORS[el]
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if not self._is_visible(el, "2D", v):
                     continue
                 p = self.point2d(el, v)
@@ -2244,7 +2268,6 @@ class AircraftViewer:
         self._draw_fin_2d()
         self._draw_velocity_arrow()
         self._draw_weights_2d(self.ax)
-        self._draw_filtered_2d(self.ax)
         if self.show_legends:
             self._draw_legends()
 
@@ -2360,21 +2383,30 @@ class AircraftViewer:
             ax.plot([a[0], b[0]], [a[1], b[1]], color=BODY_ARROW, lw=2.0,
                     solid_capstyle="round", alpha=alpha, zorder=2)
 
-        # Measured pixels: GT (filled) and Noisy_GT (open) + GT overlay.
+        # Each variant obeys its visibility-grid row (kind "2D").
+        def vis(el, v):
+            return self._is_visible(el, "2D", v)
+
+        # Measured pixels: GT (filled) and Noisy_GT (open).
         for v in ("GT", "Noisy_GT"):
             for el in KEYPOINTS:
                 p = self.point2d(el, v)
-                if p is not None:
+                if p is not None and vis(el, v):
                     marker(p, el, v)
         pg = {el: self.point2d(el, "GT") for el in KEYPOINTS}
-        if pg["P1_tail"] is not None and pg["P2_nose"] is not None:
+        if vis("P1_tail", "GT") and vis("P2_nose", "GT") \
+                and pg["P1_tail"] is not None and pg["P2_nose"] is not None:
             arrow(pg["P1_tail"], pg["P2_nose"], BODY_ARROW, 2.0)
-        if pg["P3_left_wing"] is not None and pg["P4_right_wing"] is not None:
+        if vis("P3_left_wing", "GT") and vis("P4_right_wing", "GT") \
+                and pg["P3_left_wing"] is not None \
+                and pg["P4_right_wing"] is not None:
             arrow(pg["P3_left_wing"], pg["P4_right_wing"], WING_ARROW, 1.6)
-        fin_px("GT")
+        if all(vis(el, "GT") for el in KEYPOINTS):
+            fin_px("GT")
 
         # Reprojected Computed points + overlay at reduced alpha.
-        proj = self._projected_computed_2d()
+        proj = {el: p for el, p in self._projected_computed_2d().items()
+                if vis(el, "Computed")}
         for el, p in proj.items():
             marker(p, el, "Computed", alpha=RESULTS_PT_ALPHA)
         if "P1_tail" in proj and "P2_nose" in proj:
@@ -2383,7 +2415,21 @@ class AircraftViewer:
         if "P3_left_wing" in proj and "P4_right_wing" in proj:
             arrow(proj["P3_left_wing"], proj["P4_right_wing"],
                   WING_ARROW, 1.6, alpha=RESULTS_SEG_ALPHA)
-        fin_px("Computed", alpha=RESULTS_SEG_ALPHA)
+        if all(vis(el, "Computed") for el in KEYPOINTS):
+            fin_px("Computed", alpha=RESULTS_SEG_ALPHA)
+
+        # Filtered keypoints (FiltCmp) when its grid row is checked.
+        fpts = {el: self.point2d(el, FILT) for el in KEYPOINTS
+                if self._is_visible(el, "2D", FILT)
+                and self.point2d(el, FILT) is not None}
+        for el, p in fpts.items():
+            marker(p, el, FILT)
+        if "P1_tail" in fpts and "P2_nose" in fpts:
+            arrow(fpts["P1_tail"], fpts["P2_nose"], BODY_ARROW, 2.0,
+                  alpha=RESULTS_SEG_ALPHA)
+        if "P3_left_wing" in fpts and "P4_right_wing" in fpts:
+            arrow(fpts["P3_left_wing"], fpts["P4_right_wing"], WING_ARROW, 1.6,
+                  alpha=RESULTS_SEG_ALPHA)
 
         # Dotted reference -> reprojection connectors (reference = the solve
         # source when known, else GT).
@@ -2500,7 +2546,8 @@ class AircraftViewer:
 
     def _on_scn_press(self, event):
         """Scenario-results: start a drag/click, or reset on double-click."""
-        if self.view != "scenario_results" or self._scenario is None:
+        if self.view not in ("scenario_results", "scenario_dims") \
+                or self._scenario is None:
             return
         if event.inaxes not in self._scn_axes():
             return
@@ -2518,8 +2565,8 @@ class AircraftViewer:
             return
         px0, x0, ax0 = self._scn_press
         self._scn_press = None
-        if self.view != "scenario_results" or self._scenario is None \
-                or x0 is None:
+        if self.view not in ("scenario_results", "scenario_dims") \
+                or self._scenario is None or x0 is None:
             return
         n = self._scenario["n"]
         if abs(event.x - px0) < 5:               # a click: go to nearest frame
@@ -2644,6 +2691,21 @@ class AircraftViewer:
                 f"2D filt<comp  : {beat_fc}/{n} frames",
                 f"3D filt<comp  : {beat_fc3}/{n} frames",
             ]
+            # 3-way per-frame winner (smallest 2D error): which of noisy /
+            # filtered / computed is closest to GT. Percentages sum to 100%
+            # over the frames where all three are defined.
+            stack = np.vstack([s["e2d_n"], fe2, s["e2d_c"]])
+            valid = np.all(np.isfinite(stack), axis=0)
+            nv = int(valid.sum())
+            if nv:
+                win = np.argmin(stack[:, valid], axis=0)
+                pct = [100.0 * int(np.sum(win == i)) / nv for i in range(3)]
+                rows += [
+                    "— who wins (2D, closest to GT) —",
+                    f"noisy  wins   : {pct[0]:5.1f}%",
+                    f"filt   wins   : {pct[1]:5.1f}%",
+                    f"comp   wins   : {pct[2]:5.1f}%",
+                ]
         # "joint constrained" only: how many frames the verdict rejected.
         if s.get("has_verdict"):
             rej_n = int(np.sum(s["reject"]))
@@ -2696,6 +2758,125 @@ class AircraftViewer:
                     markersize=5, markerfacecolor="none",
                     markeredgecolor=SCN_FILTERED, markeredgewidth=1.4,
                     label="filtered (predicted)")
+
+    # ----------------------------------- scenario dimensions results #
+    def _scenario_dims_series(self):
+        """Per-frame dimension errors (BodyLength, WingsSpan, Alpha/cross) of the
+        Computed and Filtered reconstructions vs GT, or None.
+
+        Reuses ``main.aircraft_stats`` for the geometry of each variant; the
+        filtered geometry comes from the ``doc["Filtered"]`` keypoints (via
+        ``_filtered_doc``). ``bl_*`` = body-length error (m), ``ws_*`` =
+        wing-span error (m), ``al_*`` = cross/alpha error (0..1, tail..nose),
+        with ``_c`` = Computed and ``_f`` = Filtered. NaN where a variant has no
+        geometry for that frame (e.g. a rejected frame has no Computed).
+        """
+        if self._scenario is None:
+            return None
+        filtered = bool(self._scenario.get("filtered"))
+        cols = {k: [] for k in ("frames", "bl_c", "bl_f", "ws_c", "ws_f",
+                                "al_c", "al_f", "reject")}
+
+        def _err(stat, gt, key):
+            return abs(stat[key] - gt[key]) \
+                if (stat is not None and key in stat and key in gt) else np.nan
+
+        for i, d in enumerate(self._scenario["docs"]):
+            gt = algo.aircraft_stats(d, "GT")
+            if gt is None or "wing_span" not in gt:   # need the full GT aircraft
+                continue
+            co = algo.aircraft_stats(d, "Computed")
+            fo = None
+            if filtered:
+                fd = self._filtered_doc(d)
+                fo = algo.aircraft_stats(fd, "Computed") if fd else None
+            cols["frames"].append(i)
+            cols["bl_c"].append(_err(co, gt, "body_len"))
+            cols["bl_f"].append(_err(fo, gt, "body_len"))
+            cols["ws_c"].append(_err(co, gt, "wing_span"))
+            cols["ws_f"].append(_err(fo, gt, "wing_span"))
+            cols["al_c"].append(_err(co, gt, "cross"))
+            cols["al_f"].append(_err(fo, gt, "cross"))
+            rej = d.get("Rejection")
+            cols["reject"].append(bool(rej.get("reject")) if rej else False)
+        if not cols["frames"]:
+            return None
+        out = {k: np.array(v) for k, v in cols.items()}
+        out["filtered"] = filtered
+        return out
+
+    def _render_scenario_dims(self):
+        """Dimension errors over the scenario: BodyLength (m), WingsSpan (m) and
+        Alpha/cross (0..1) per frame, Computed vs Filtered against GT."""
+        axbl, axws, axal = self._ax_sc2d, self._ax_sc3d, self._ax_scang
+        for a in (axbl, axws, axal):
+            a.clear()
+            a.set_visible(True)
+
+        s = self._scenario_dims_series()
+        if s is None:
+            axws.set_visible(False)
+            axal.set_visible(False)
+            axbl.set_axis_off()
+            msg = ("Load a scenario (Load Scenario)" if self._scenario is None
+                   else "Press Solve All to compute the scenario")
+            axbl.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
+                      color="#555555", transform=axbl.transAxes)
+            return
+
+        frames = s["frames"]
+        panels = [(axbl, "bl_c", "bl_f", "BodyLength err (m)"),
+                  (axws, "ws_c", "ws_f", "WingsSpan err (m)"),
+                  (axal, "al_c", "al_f", "Alpha/cross err")]
+        for ax, kc, kf, ylabel in panels:
+            ax.plot(frames, s[kc], color=SCN_COMPUTED, lw=1.6,
+                    label="Computed → GT")
+            if s["filtered"]:
+                ax.plot(frames, s[kf], color=SCN_FILTERED, lw=1.6, ls="--",
+                        label="Filtered → GT")
+            self._mark_rejected_frames(ax, frames, s["reject"], s[kc])
+            ax.set_ylabel(ylabel)
+            ax.grid(True, linestyle=":", alpha=0.4)
+            ax.legend(loc="upper right", fontsize=8)
+        axbl.set_title("Scenario dimensions — error per frame vs GT   "
+                       "(drag: zoom · click: go to frame · double-click: reset)",
+                       fontsize=10)
+        axbl.tick_params(labelbottom=False)
+        axws.tick_params(labelbottom=False)
+        axal.set_xlabel("frame")
+
+        # Aggregate means per algorithm.
+        def _m(key):
+            return np.nanmean(s[key]) if np.any(np.isfinite(s[key])) else np.nan
+        rows = ["dimension error (mean vs GT)", "            Computed  Filtered"]
+        labels = [("BodyLength", "bl_c", "bl_f", "m"),
+                  ("WingsSpan ", "ws_c", "ws_f", "m"),
+                  ("Alpha     ", "al_c", "al_f", "")]
+        for name, kc, kf, unit in labels:
+            fv = f"{_m(kf):8.3f}" if s["filtered"] else "     —  "
+            rows.append(f"{name}: {_m(kc):8.3f}  {fv}  {unit}")
+        axbl.text(0.01, 0.03, "\n".join(rows), transform=axbl.transAxes,
+                  va="bottom", ha="left", fontsize=8, family="monospace",
+                  color="#222222",
+                  bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
+                            edgecolor="#888888", alpha=0.9))
+
+        # Current-frame marker + shared x-zoom (reuses the scenario-results zoom).
+        for a in (axbl, axws, axal):
+            a.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
+                      alpha=0.6, zorder=4)
+        if self._scn_xlim is not None:
+            lo, hi = self._scn_xlim
+            m = (frames >= lo) & (frames <= hi)
+            for ax, kc, kf, _ylabel in panels:
+                ax.set_xlim(lo, hi)
+                series = [s[kc]] + ([s[kf]] if s["filtered"] else [])
+                vals = np.concatenate([np.asarray(sr, float)[m] for sr in series]) \
+                    if m.any() else np.array([])
+                vals = vals[np.isfinite(vals)]
+                if vals.size:
+                    pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
+                    ax.set_ylim(vals.min() - pad, vals.max() + pad)
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).
@@ -2970,7 +3151,7 @@ class AircraftViewer:
         for el in KEYPOINTS:
             color = POINT_COLORS[el]
             ray_done = False
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if not self._is_visible(el, "3D", v):
                     continue
                 Pt = self.point3d(el, v)
@@ -2995,7 +3176,7 @@ class AircraftViewer:
         # 2D keypoints on the virtual plane (kind "2D").
         for el in KEYPOINTS:
             color = POINT_COLORS[el]
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if not self._is_visible(el, "2D", v):
                     continue
                 q3 = map2d(el, v)
@@ -3111,7 +3292,7 @@ class AircraftViewer:
         ax.add_artist(leg1)
 
         marker_handles = []
-        for v in VARIANTS:
+        for v in DISPLAY_VARIANTS:
             style = VARIANT_MARKERS[v]
             marker_handles.append(Line2D(
                 [0], [0], marker=style["marker"], linestyle="none", markersize=9,
@@ -3189,7 +3370,7 @@ class AircraftViewer:
         for el in KEYPOINTS:
             color = POINT_COLORS[el]
             ray_done = False
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if not self._is_visible(el, "3D", v):
                     continue
                 Pt = self.point3d(el, v)
@@ -3210,7 +3391,7 @@ class AircraftViewer:
         # 2D plane points.
         for el in KEYPOINTS:
             color = POINT_COLORS[el]
-            for v in VARIANTS:
+            for v in DISPLAY_VARIANTS:
                 if not self._is_visible(el, "2D", v):
                     continue
                 q3 = map2d(el, v)
@@ -3447,23 +3628,34 @@ class AircraftViewer:
                         alpha=alpha_seg)
             return q3
 
+        # Each variant obeys its visibility-grid row (kind "3D").
         gt = {el: (self.point3d(el, "GT"), "GT") for el in KEYPOINTS
-              if self.point3d(el, "GT") is not None}
+              if self._is_visible(el, "3D", "GT")
+              and self.point3d(el, "GT") is not None}
         comp = {el: (self.point3d(el, "Computed"), "Computed")
                 for el in KEYPOINTS
-                if self.point3d(el, "Computed") is not None}
+                if self._is_visible(el, "3D", "Computed")
+                and self.point3d(el, "Computed") is not None}
+        filt = {el: (self.point3d(el, FILT), FILT) for el in KEYPOINTS
+                if self._is_visible(el, "3D", FILT)
+                and self.point3d(el, FILT) is not None}
 
         gt_q = draw(gt, 1.0, 1.0)
         for el, q in gt_q.items():
             ax.text(q[0], q[1], q[2], "  " + el.split("_")[0], fontsize=9)
         comp_q = draw(comp, RESULTS_PT_ALPHA, RESULTS_SEG_ALPHA)
+        filt_q = draw(filt, RESULTS_PT_ALPHA, RESULTS_SEG_ALPHA) if filt else {}
 
-        # Dotted GT -> computed connectors.
+        # Dotted GT -> computed / GT -> filtered connectors.
         for el in KEYPOINTS:
             if el in gt_q and el in comp_q:
                 a, b = gt_q[el], comp_q[el]
                 ax.plot([a[0], b[0]], [a[1], b[1]], [a[2], b[2]],
                         color="#777777", lw=0.8, linestyle=":")
+            if el in gt_q and el in filt_q:
+                a, b = gt_q[el], filt_q[el]
+                ax.plot([a[0], b[0]], [a[1], b[1]], [a[2], b[2]],
+                        color="#17becf", lw=0.8, linestyle=":")
 
         # Velocity arrows (checked variants) from the body midpoint, drawn
         # 0.8 body-lengths long so they stay near the aircraft. Noisy_GT (no 3D

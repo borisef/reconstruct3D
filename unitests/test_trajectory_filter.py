@@ -180,6 +180,8 @@ def _load_mini_scenario(v, n=12, gap=(5, 6)):
                    "views": [{"id": i} for i in range(n)],
                    "coords": [{} for _ in range(n)], "meta": None}
     v._last_solve_source = "Noisy_GT"
+    v._frame_idx = 0
+    v.doc = docs[0]                 # as _on_load_scenario does
     return docs
 
 
@@ -222,9 +224,61 @@ def test_scenario_results_renders_with_filter(viewer):
     s = viewer._scenario_error_series()
     assert "filtered" in s
     viewer._on_view("Scenario results")   # must not raise with the overlay
-    # the aggregate stats box must report the filtered trajectory too
+    # the aggregate stats box must report the filtered trajectory + 3-way wins
     box = " ".join(t.get_text() for t in viewer._ax_sc2d.texts)
     assert "2D filtered" in box and "filt<comp" in box
+    assert "noisy  wins" in box and "comp   wins" in box
+
+
+def test_filtcmp_is_a_grid_variant(viewer):
+    from viewer import FILT, DISPLAY_VARIANTS
+    assert FILT in DISPLAY_VARIANTS
+    assert viewer._grid.nrows == len(DISPLAY_VARIANTS)
+    docs = _load_mini_scenario(viewer)
+    # before filtering: FiltCmp disabled everywhere; point lookups return None
+    c = viewer._col_index("P1_tail", "3D")
+    assert not viewer._cell_enabled(c, FILT)
+    viewer._on_filter_all(None)
+    # after Filter All: FiltCmp enabled and auto-checked on keypoint columns
+    assert viewer._cell_enabled(c, FILT)
+    assert viewer.visible[(c, FILT)] is True
+    assert viewer.point3d("P1_tail", FILT) is not None
+    assert viewer.point2d("P1_tail", FILT) is not None
+    assert viewer.velocity(FILT) is None          # no filtered velocity
+
+
+def test_filtcmp_renders_in_all_views(viewer):
+    _load_mini_scenario(viewer)
+    viewer._on_filter_all(None)
+    for name in ("2D", "2D results", "3D results", "3D interactive",
+                 "Pinhole (scheme)"):
+        viewer._on_view(name)                     # must not raise with FiltCmp on
+
+
+def test_results_views_respond_to_grid(viewer):
+    from viewer import KEYPOINTS
+    _load_mini_scenario(viewer)
+    viewer._on_solve_all(None)                 # auto-shows Computed
+    viewer._on_view("2D results")
+    n_all = len(viewer.ax.lines)
+    # uncheck Computed on every 2D keypoint column -> its markers disappear
+    for el in KEYPOINTS:
+        viewer.visible[(viewer._col_index(el, "2D"), "Computed")] = False
+    viewer.render()
+    assert len(viewer.ax.lines) < n_all
+
+
+def test_scenario_dims_view_renders(viewer):
+    _load_mini_scenario(viewer)
+    viewer._on_solve_all(None)
+    s = viewer._scenario_dims_series()
+    assert s is not None and {"bl_c", "ws_c", "al_c"} <= set(s)
+    viewer._on_filter_all(None)
+    s = viewer._scenario_dims_series()
+    assert s["filtered"] is True
+    viewer._on_view("Scenario: Dimensions")       # must not raise
+    box = " ".join(t.get_text() for t in viewer._ax_sc2d.texts)
+    assert "BodyLength" in box and "WingsSpan" in box and "Alpha" in box
 
 
 def test_solve_all_clears_stale_filter(viewer):
