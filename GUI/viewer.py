@@ -83,6 +83,7 @@ if _ROOT not in sys.path:
 
 import aircraft_io as aio  # noqa: E402
 import main as algo  # noqa: E402  (solver + shared results/stats helpers)
+import trajectory_filter as tf  # noqa: E402  (temporal trajectory filtering)
 from aircraft_frame import AircraftFrame  # noqa: E402
 
 
@@ -211,6 +212,7 @@ SCN_NOISY = "#ff7f0e"     # Noisy_GT-vs-GT baseline line (2D only)
 SCN_3D = "#6a3d9a"        # Computed-vs-GT 3D error line
 SCN_BODYANG = "#2ca02c"   # body-axis (yaw+pitch) attitude error line
 SCN_ROLL = "#8c564b"      # roll attitude error line
+SCN_FILTERED = "#17becf"  # Filtered-vs-GT line (temporal trajectory filter)
 
 # ----- "Change GT" editing view -------------------------------------------- #
 # Same 3D scene; the camera starts at preset "4" and is driven by the mouse,
@@ -584,6 +586,8 @@ class AircraftViewer:
         self.algo_params = self._startup_algo_params()
         # Weight parameters (Set Weights form), same priority chain as algo params.
         self.weight_params = self._startup_weight_params()
+        # Filter parameters (Set Filter Params form), same priority chain.
+        self.filter_params = self._startup_filter_params()
         self._refresh_corrected_velocity()  # populate the live Computed velocity
         self._init_visibility()
 
@@ -642,6 +646,7 @@ class AircraftViewer:
                         exist_ok=True)
             data = dict(self.algo_params)
             data["_weight_params"] = dict(getattr(self, "weight_params", {}))
+            data["_filter_params"] = dict(getattr(self, "filter_params", {}))
             with open(self._prefs_path, "w") as fh:
                 json.dump(data, fh, indent=2)
         except Exception:  # pragma: no cover - best-effort persistence
@@ -674,6 +679,16 @@ class AircraftViewer:
             return algo.weight_params(override=p)
         except ValueError:
             return dict(algo.DEFAULT_WEIGHT_PARAMS)
+
+    def _startup_filter_params(self):
+        """Effective filter params at load: defaults < remembered preference."""
+        p = dict(tf.DEFAULT_FILTER_PARAMS)
+        prefs = self._load_prefs().get("_filter_params") or {}
+        p.update({k: v for k, v in prefs.items() if k in p})
+        try:
+            return tf.filter_params(override=p)
+        except ValueError:
+            return tf.filter_params()
 
     # --------------------------------------------------------- visibility #
     def _init_visibility(self):
@@ -918,6 +933,11 @@ class AircraftViewer:
         self._btn_weights = Button(ax_wts, "Set Weights")
         self._btn_weights.on_clicked(self._on_set_weights)
 
+        # Set Filter Params: to the right of Set Algo Params (temporal filtering).
+        ax_fprm = self.fig.add_axes([0.267, 0.388, 0.081, 0.048])
+        self._btn_filter_params = Button(ax_fprm, "Set Filter Params")
+        self._btn_filter_params.on_clicked(self._on_set_filter_params)
+
         # ShowWeights: overlay per-keypoint weights in the 2D views.
         ax_showw = self.fig.add_axes([0.267, 0.333, 0.093, 0.052])
         ax_showw.set_facecolor("none")
@@ -928,8 +948,8 @@ class AircraftViewer:
         self._showw_check.on_clicked(self._on_show_weights)
 
         for btn in (self._btn_load, self._btn_save, self._btn_solve,
-                    self._btn_params, self._btn_weights, self._btn_noise_up,
-                    self._btn_noise_down):
+                    self._btn_params, self._btn_weights, self._btn_filter_params,
+                    self._btn_noise_up, self._btn_noise_down):
             btn.label.set_fontsize(8)
         self._btn_solve.label.set_fontweight("bold")   # emphasize Solve
 
@@ -955,6 +975,9 @@ class AircraftViewer:
         ax_sall = self.fig.add_axes([0.186, 0.205, 0.070, 0.045])
         self._btn_save_all = Button(ax_sall, "Save All")
         self._btn_save_all.on_clicked(self._on_save_all)
+        ax_filall = self.fig.add_axes([0.259, 0.205, 0.070, 0.045])
+        self._btn_filter_all = Button(ax_filall, "Filter All")
+        self._btn_filter_all.on_clicked(self._on_filter_all)
         ax_jprev = self.fig.add_axes([0.015, 0.15, 0.040, 0.045])
         self._btn_jump_prev = Button(ax_jprev, "<<")
         self._btn_jump_prev.on_clicked(
@@ -973,7 +996,8 @@ class AircraftViewer:
         self._btn_play = Button(ax_play, "Play")
         self._btn_play.on_clicked(lambda _e: self._on_play_toggle())
         for btn in (self._btn_load_scn, self._btn_solve_all,
-                    self._btn_save_all, self._btn_jump_prev, self._btn_prev,
+                    self._btn_save_all, self._btn_filter_all,
+                    self._btn_jump_prev, self._btn_prev,
                     self._btn_next, self._btn_jump_next, self._btn_play):
             btn.label.set_fontsize(8)
         self._btn_solve_all.label.set_fontweight("bold")   # emphasize Solve
@@ -1128,8 +1152,10 @@ class AircraftViewer:
         docs = self._scenario["docs"]
         n = len(docs)
         step = max(1, n // 40)          # repaint ~40 times (redraw cost adds up)
+        self._scenario["filtered"] = False   # re-solve invalidates old filtering
         ok = fail = 0
         for i, d in enumerate(docs):
+            d["Filtered"] = None
             try:
                 algo.solve_document(d, params=self.algo_params,
                                     weights=self.weight_params)
@@ -1274,8 +1300,10 @@ class AircraftViewer:
         scn = self._scenario
         docs = scn["docs"]
 
+        filtered = bool(scn.get("filtered"))
         noisy_camera_view, noisy_metadata = [], []
         computed_coord, computed_ypr, computed_camera_view = [], [], []
+        filtered_coord, filtered_ypr, filtered_camera_view = [], [], []
         for i, d in enumerate(docs):
             c2, c3 = d["Coordinates_2D"], d["Coordinates_3D"]
             fx, fy, cx, cy = aio.camera_intrinsics(d["Camera_parameters"])
@@ -1312,7 +1340,28 @@ class AircraftViewer:
                 "pitch": None if ypr is None else ypr[1],
                 "roll": None if ypr is None else ypr[2]})
 
-        return {
+            if filtered:
+                fb = d.get("Filtered")
+                fc, fcv = {"id": i}, {"id": i}
+                for src, (k3, k2) in SCENARIO_KP.items():
+                    P = None if fb is None else fb["coords_3d"].get(k3)
+                    # Filtered 3D back in the dataset Y-up frame.
+                    fc[src] = None if P is None else [P[0], -P[1], P[2]]
+                    px = None if fb is None else fb["coords_2d"].get(k2)
+                    fcv[src] = None if px is None else [float(px[0]),
+                                                        float(px[1])]
+                fc["source"] = None if fb is None else fb["source"]
+                filtered_coord.append(fc)
+                filtered_camera_view.append(fcv)
+                fypr = self._filtered_ypr_dataset(fb)
+                filtered_ypr.append({
+                    "id": i,
+                    "source": None if fb is None else fb["source"],
+                    "yaw": None if fypr is None else fypr[0],
+                    "pitch": None if fypr is None else fypr[1],
+                    "roll": None if fypr is None else fypr[2]})
+
+        out = {
             "camera": scn["camera"],
             "camera_view": scn["views"],
             "coords_wrt_camera": scn["coords"],
@@ -1329,6 +1378,32 @@ class AircraftViewer:
             "computed_ypr_deg_wrt_camera": computed_ypr,
             "computed_camera_view": computed_camera_view,
         }
+        if filtered:
+            out["filter_params"] = dict(self.filter_params)
+            out["filtered_coord_wrt_camera"] = filtered_coord
+            out["filtered_ypr_deg_wrt_camera"] = filtered_ypr
+            out["filtered_camera_view"] = filtered_camera_view
+        return out
+
+    def _filtered_ypr_dataset(self, block):
+        """Filtered yaw/pitch/roll (deg) in the dataset Y-up frame, or None.
+
+        The Filtered keypoints are in the viewer's Y-down frame; flip Y back and
+        reuse the solver pose metric so the angles match the dataset convention
+        (mirrors ``_computed_ypr_dataset``).
+        """
+        if block is None:
+            return None
+        pts = {}
+        for k in aio.KEYPOINTS_3D:
+            P = block["coords_3d"].get(k)
+            if P is None:
+                return None
+            pts[k] = aio.vec3([P[0], -P[1], P[2]])
+        tmp = {"Coordinates_3D": {k: {"Computed": pts[k]} for k in pts}}
+        st = algo.aircraft_stats(tmp, "Computed")
+        return None if st is None or "ypr" not in st else \
+            [float(a) for a in st["ypr"]]
 
     @staticmethod
     def _ask_save_path(initialdir, initialfile):
@@ -1423,6 +1498,59 @@ class AircraftViewer:
         """ShowWeights checkbox: overlay per-keypoint weights in the 2D views."""
         self.show_weights = not self.show_weights
         self.render()
+
+    def _filter_params_text(self):
+        f = self.filter_params
+        if f["method"] == "kalman":
+            return f"kalman, channels [{f['channels']}]"
+        return (f"poly deg{f['poly_degree']} win{f['window_size']}, "
+                f"channels [{f['channels']}]")
+
+    def _on_set_filter_params(self, _event):
+        """Set Filter Params button: pop the form, keep the result."""
+        params = self._ask_filter_params()
+        if params is None:          # cancelled (or Tk unavailable)
+            return
+        self.filter_params = tf.filter_params(override=params)
+        self._save_prefs()          # remember for the next run
+        self._status.set_text(self._status_text()
+                              + f"  [filter: {self._filter_params_text()}]")
+        self.fig.canvas.draw_idle()
+
+    def _on_filter_all(self, _event):
+        """Filter All button: temporally filter the solved scenario poses.
+
+        Requires a loaded scenario in which every frame has been solved (so each
+        carries a Computed solution or a Rejection). Writes a Filtered block per
+        frame (filling rejected frames by prediction) without touching the raw
+        Computed solve; navigation/Play then overlay the filtered trajectory.
+        """
+        if self._scenario is None:
+            self._show_info("Filter All", "Load and Solve All a scenario first.")
+            return
+        docs = self._scenario["docs"]
+        if not any(d.get("Coordinates_3D", {}).get("P1_tail", {}).get("Computed")
+                   for d in docs):
+            self._show_info("Filter All", "Solve All for the scenario first.")
+            return
+        if self._playing:
+            self._stop_play()
+        try:
+            res = tf.filter_scenario(docs, self.filter_params)
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"filter failed: {exc}")
+            self.fig.canvas.draw_idle()
+            return
+        self._scenario["filtered"] = True
+        n = len(res)
+        filled = sum(1 for b in res if b and b["source"] == "predicted")
+        got = sum(1 for b in res if b is not None)
+        self._status.set_text(
+            self._status_text()
+            + f"  [filtered: {got}/{n}, {filled} predicted; "
+            + f"{self._filter_params_text()}]")
+        self.render()
+        self.fig.canvas.draw_idle()
 
     def _weight_source(self):
         """Variant the weights derive from (matches the solve input)."""
@@ -1529,6 +1657,144 @@ class AircraftViewer:
             .grid(row=rrel + 1, column=0, pady=(12, 0))
         ttk.Button(frm, text="Cancel", command=win.destroy) \
             .grid(row=rrel + 1, column=1, pady=(12, 0))
+
+        try:
+            if parent is not None:
+                win.transient(parent)
+            win.grab_set()
+            if parent is not None:
+                win.wait_window()
+            else:
+                win.mainloop()
+        except Exception:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            return None
+        return result.get("params")
+
+    def _draw_filtered_2d(self, ax):
+        """Overlay this frame's temporally-filtered keypoints on a 2D view.
+
+        Drawn (after Filter All) as black hollow diamonds joined by the filtered
+        body/wing segments. A rejected frame -- which has no Computed solution --
+        still shows a filtered (predicted) aircraft here, which is the whole
+        point of the gap-filling; the title tag flags measured vs predicted.
+        """
+        fb = self.doc.get("Filtered")
+        if fb is None:
+            return
+        pts = {}
+        for el in KEYPOINTS:
+            px = fb["coords_2d"].get(ELEMENT_2D[el])
+            if px is not None:
+                pts[el] = np.asarray(px, dtype=float)
+                ax.plot(px[0], px[1], linestyle="none", marker="D",
+                        markersize=8, markeredgecolor="black",
+                        markerfacecolor="none", markeredgewidth=1.4, zorder=5)
+        for a, b in (("P1_tail", "P2_nose"), ("P3_left_wing", "P4_right_wing")):
+            if a in pts and b in pts:
+                ax.plot([pts[a][0], pts[b][0]], [pts[a][1], pts[b][1]],
+                        color="black", lw=1.0, ls="--", alpha=0.7, zorder=4)
+        tag = "filtered (predicted)" if fb["source"] == "predicted" \
+            else "filtered"
+        ax.text(0.01, 0.985, tag, transform=ax.transAxes, ha="left", va="top",
+                fontsize=9, fontweight="bold", color="black")
+
+    def _ask_filter_params(self):
+        """Modal trajectory-filter form; returns a params dict or None.
+
+        Lists every ``trajectory_filter`` parameter: the method combo
+        (kalman / poly), the channels to filter, dt, the Kalman noise terms, the
+        polynomial window/degree and the three behaviour toggles. Opens
+        pre-filled with the current filter params and validates before closing.
+        """
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            from tkinter import messagebox
+        except Exception:
+            return None
+
+        parent = getattr(tk, "_default_root", None)
+        try:
+            win = tk.Toplevel(parent) if parent is not None else tk.Tk()
+        except Exception:
+            return None
+
+        cur = self.filter_params
+        win.title("Filter parameters")
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=12)
+        frm.grid()
+
+        row = 0
+        ttk.Label(frm, text="method").grid(row=row, column=0, sticky="w")
+        method = ttk.Combobox(frm, state="readonly",
+                              values=tf.METHOD_OPTIONS, width=12)
+        method.grid(row=row, column=1, sticky="w", padx=(8, 0))
+        method.set(cur["method"])
+        row += 1
+
+        ttk.Label(frm, text="channels (comma)").grid(row=row, column=0,
+                                                     sticky="w", pady=(6, 0))
+        chan_var = tk.StringVar(win, cur["channels"])
+        ttk.Entry(frm, textvariable=chan_var, width=22) \
+            .grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        row += 1
+
+        entries = {}
+        fields = [
+            ("dt_seconds", "dt_seconds"),
+            ("process_noise_pos", "process_noise_pos (kalman)"),
+            ("process_noise_ang", "process_noise_ang (kalman)"),
+            ("meas_noise_pos_m", "meas_noise_pos_m (kalman)"),
+            ("meas_noise_ang_deg", "meas_noise_ang_deg (kalman)"),
+            ("init_cov", "init_cov (kalman)"),
+            ("window_size", "window_size (poly)"),
+            ("poly_degree", "poly_degree (poly)"),
+        ]
+        for key, label in fields:
+            ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w",
+                                            pady=(6, 0))
+            var = tk.StringVar(win, f"{cur[key]:g}")
+            ttk.Entry(frm, textvariable=var, width=12) \
+                .grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+            entries[key] = var
+            row += 1
+
+        bools = {}
+        for key, label in [("fill_rejected", "fill_rejected"),
+                           ("angle_unwrap", "angle_unwrap"),
+                           ("reproject_update_results",
+                            "reproject_update_results")]:
+            var = tk.BooleanVar(win, bool(cur[key]))
+            ttk.Checkbutton(frm, text=label, variable=var) \
+                .grid(row=row, column=0, columnspan=2, sticky="w", pady=(6, 0))
+            bools[key] = var
+            row += 1
+
+        result = {}
+
+        def _ok():
+            params = {"method": method.get(), "channels": chan_var.get().strip()}
+            for key, var in entries.items():
+                params[key] = var.get().strip()
+            for key, var in bools.items():
+                params[key] = bool(var.get())
+            try:
+                tf.filter_params(override=params)        # validate before close
+            except ValueError as exc:
+                messagebox.showerror("Invalid parameter", str(exc), parent=win)
+                return
+            result["params"] = params
+            win.destroy()
+
+        ttk.Button(frm, text="OK", command=_ok) \
+            .grid(row=row, column=0, pady=(12, 0))
+        ttk.Button(frm, text="Cancel", command=win.destroy) \
+            .grid(row=row, column=1, pady=(12, 0))
 
         try:
             if parent is not None:
@@ -1978,6 +2244,7 @@ class AircraftViewer:
         self._draw_fin_2d()
         self._draw_velocity_arrow()
         self._draw_weights_2d(self.ax)
+        self._draw_filtered_2d(self.ax)
         if self.show_legends:
             self._draw_legends()
 
@@ -2179,7 +2446,53 @@ class AircraftViewer:
             return None
         out = {k: np.array(v) for k, v in cols.items()}
         out["has_verdict"] = has_verdict
+        # Filtered trajectory errors (after Filter All): computed over EVERY frame
+        # carrying a Filtered block -- including the rejected frames the filter
+        # fills -- so the overlay shows both the smoothing and the gap-filling.
+        if self._scenario.get("filtered"):
+            fcol = {k: [] for k in
+                    ("frames", "e2d", "e3d", "body_angle", "roll", "pred")}
+            for i, d in enumerate(self._scenario["docs"]):
+                fb = d.get("Filtered")
+                fd = self._filtered_doc(d)
+                if fd is None:
+                    continue
+                e2 = algo.reprojection_errors_px(fd, "GT")
+                e3 = algo.keypoint_errors_3d(fd)
+                ang = algo.orientation_errors_deg(fd)
+                fcol["frames"].append(i)
+                fcol["e2d"].append(e2["mean"] if e2 else np.nan)
+                fcol["e3d"].append(e3["mean"] if e3 else np.nan)
+                fcol["body_angle"].append(ang["body_angle"] if ang else np.nan)
+                fcol["roll"].append(ang["roll"] if ang else np.nan)
+                fcol["pred"].append(fb["source"] == "predicted")
+            if fcol["frames"]:
+                out["filtered"] = {k: np.array(v) for k, v in fcol.items()}
         return out
+
+    def _filtered_doc(self, d):
+        """A lightweight doc whose Computed is the frame's Filtered solution.
+
+        Lets the shared main.py error helpers (reprojection_errors_px,
+        keypoint_errors_3d, orientation_errors_deg) score the filtered keypoints
+        against the same GT without touching the real document. None when the
+        frame has no Filtered block.
+        """
+        fb = d.get("Filtered")
+        if fb is None:
+            return None
+        c3, c2 = d["Coordinates_3D"], d["Coordinates_2D"]
+        t3, t2 = {}, {}
+        for k in aio.KEYPOINTS_3D:
+            P = fb["coords_3d"].get(k)
+            t3[k] = {"GT": c3[k].get("GT"),
+                     "Computed": None if P is None else aio.vec3(P)}
+        for k in aio.KEYPOINTS_2D:
+            px = fb["coords_2d"].get(k)
+            t2[k] = {"GT": c2[k].get("GT"),
+                     "Computed": None if px is None else aio.vec2(px)}
+        return {"Camera_parameters": d["Camera_parameters"],
+                "Coordinates_3D": t3, "Coordinates_2D": t2}
 
     # ----------------------------------- scenario-results interaction #
     def _scn_axes(self):
@@ -2270,6 +2583,7 @@ class AircraftViewer:
                   label="Computed → GT")
         self._mark_rejected_frames(ax2d, frames, s["reject"], s["e2d_c"],
                                    label=True)
+        self._plot_filtered_series(ax2d, s, "e2d")
         ax2d.set_ylabel("2D error (px)")
         ax2d.set_title("Scenario results — mean error per frame   "
                        "(drag: zoom · click: go to frame · double-click: reset)",
@@ -2282,6 +2596,7 @@ class AircraftViewer:
                   label="Computed → GT (3D)")
         self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
                                    label=True)
+        self._plot_filtered_series(ax3d, s, "e3d")
         ax3d.set_ylabel("3D error (m)")
         ax3d.grid(True, linestyle=":", alpha=0.4)
         ax3d.legend(loc="upper right", fontsize=8)
@@ -2292,6 +2607,7 @@ class AircraftViewer:
         axang.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
         self._mark_rejected_frames(axang, frames, s["reject"], s["body_angle"],
                                    label=True)
+        self._plot_filtered_series(axang, s, "body_angle")
         axang.set_ylabel("attitude err (°)")
         axang.set_xlabel("frame")
         axang.grid(True, linestyle=":", alpha=0.4)
@@ -2309,6 +2625,25 @@ class AircraftViewer:
             f"roll          : {np.nanmean(s['roll']):6.2f} °  (mean)",
             f"2D beats noise: {beat}/{n} frames",
         ]
+        # After Filter All: report the filtered trajectory too, and how often it
+        # beats the noisy baseline and the raw Computed solution (paired on the
+        # accepted frames; the filtered mean also folds in the filled gaps).
+        f = s.get("filtered")
+        if f is not None:
+            fmap2 = dict(zip(f["frames"], f["e2d"]))
+            fmap3 = dict(zip(f["frames"], f["e3d"]))
+            fe2 = np.array([fmap2.get(int(fr), np.nan) for fr in frames])
+            fe3 = np.array([fmap3.get(int(fr), np.nan) for fr in frames])
+            beat_fn = int(np.sum(fe2 < s["e2d_n"]))      # filtered beats noise
+            beat_fc = int(np.sum(fe2 < s["e2d_c"]))      # filtered beats Computed
+            beat_fc3 = int(np.sum(fe3 < s["e3d"]))       # filtered beats Computed (3D)
+            rows += [
+                f"2D filtered   : {np.nanmean(f['e2d']):6.2f} px (mean)",
+                f"3D filtered   : {np.nanmean(f['e3d']):6.3f} m  (mean)",
+                f"2D filt<noise : {beat_fn}/{n} frames",
+                f"2D filt<comp  : {beat_fc}/{n} frames",
+                f"3D filt<comp  : {beat_fc3}/{n} frames",
+            ]
         # "joint constrained" only: how many frames the verdict rejected.
         if s.get("has_verdict"):
             rej_n = int(np.sum(s["reject"]))
@@ -2341,6 +2676,26 @@ class AircraftViewer:
             _yfit(ax2d, s["e2d_c"], s["e2d_n"])
             _yfit(ax3d, s["e3d"])
             _yfit(axang, s["body_angle"], s["roll"])
+
+    def _plot_filtered_series(self, ax, s, key):
+        """Overlay the Filtered-vs-GT error for ``key`` on a scenario subplot.
+
+        Plotted on the filter's own frame axis (which includes the filled
+        rejected frames) with hollow markers on the predicted frames, so the
+        gap-filling is visible against the Computed line.
+        """
+        f = s.get("filtered")
+        if not f:
+            return
+        ff, fy = f["frames"], f[key]
+        ax.plot(ff, fy, color=SCN_FILTERED, lw=1.6, ls="--",
+                label="Filtered → GT")
+        pred = f["pred"]
+        if pred.any():
+            ax.plot(ff[pred], fy[pred], linestyle="none", marker="o",
+                    markersize=5, markerfacecolor="none",
+                    markeredgecolor=SCN_FILTERED, markeredgewidth=1.4,
+                    label="filtered (predicted)")
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).
