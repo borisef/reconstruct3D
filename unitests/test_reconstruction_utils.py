@@ -167,3 +167,65 @@ def test_correct_velocity_degenerate_returns_input():
     assert np.allclose(ru.correct_velocity_with_2d(V, 0.0, 0.0), V)   # no 2D step
     Vz = np.array([0.0, 0.0, 5.0])                                    # nose-on
     assert np.allclose(ru.correct_velocity_with_2d(Vz, 0.01, 0.0), Vz)
+
+
+# ── enforce_upright: the flip fix (planar up/down ambiguity) ─────────────────────
+
+def _upright_quad():
+    """An upright aircraft in the solver (Y-down) frame: fin toward world-up."""
+    c = np.array([5.0, -3.0, 2600.0])
+    body = ru._normalize([0.3, 0.1, 1.0])                 # tail -> nose
+    wing = ru._normalize(np.cross(body, ru.CAMERA_UP))    # left -> right
+    P1 = c - body * 5.0
+    P2 = c + body * 5.0
+    P3 = c - wing * 20.0
+    P4 = c + wing * 20.0
+    return P1, P2, P3, P4
+
+
+def _up_dot(P1, P2, P3, P4):
+    z = np.cross(P4 - P3, P2 - P1)
+    return float(np.dot(z / np.linalg.norm(z), ru.CAMERA_UP))
+
+
+def test_enforce_upright_leaves_upright_unchanged():
+    P = _upright_quad()
+    assert _up_dot(*P) > 0                                 # precondition: upright
+    out = ru.enforce_upright(*P)
+    for a, b in zip(out, P):
+        assert np.allclose(a, b)
+
+
+def test_enforce_upright_fixes_a_flipped_solution():
+    # Knife-edge geometry (body in the image plane, wings along the viewing ray)
+    # built with the INVERTED handedness -- the real flips are near edge-on, where
+    # the wing depth is ambiguous. enforce_upright must turn it the right way up.
+    c = np.array([5.0, -3.0, 2600.0])
+    body = ru._normalize([1.0, 0.2, 0.0])                  # tail -> nose
+    wing = ru._normalize(np.cross(ru.CAMERA_UP, body))     # inverted handedness
+    F1 = c - body * 5.0;  F2 = c + body * 5.0
+    F3 = c - wing * 20.0; F4 = c + wing * 20.0
+    assert _up_dot(F1, F2, F3, F4) < 0                     # precondition: inverted
+    out = ru.enforce_upright(F1, F2, F3, F4)
+    assert _up_dot(*out) > 0                               # fixed: fin up again
+    # isometry: body kept, wingspan preserved
+    assert np.allclose(out[0], F1) and np.allclose(out[1], F2)
+    assert np.linalg.norm(out[3] - out[2]) == pytest.approx(
+        np.linalg.norm(F4 - F3))
+
+
+def test_enforce_upright_acts_only_on_the_up_direction():
+    """The fix keys off the up-vector only, NOT roll magnitude: a rolled but
+    still fin-up aircraft is left untouched (this is why it does not corrupt the
+    genuinely high-roll maneuver frames, whose fin still points up)."""
+    P1, P2, P3, P4 = _upright_quad()
+    c = 0.5 * (P1 + P2); body = ru._normalize(P2 - P1)
+    # Roll about the body axis by an angle that keeps the fin above horizontal.
+    Rroll = ru.Rotation.from_rotvec(np.deg2rad(40.0) * body).as_matrix()
+    roll = lambda P: c + Rroll @ (P - c)
+    H1, H2, H3, H4 = P1, P2, roll(P3), roll(P4)
+    assert abs(np.degrees(ru.compute_6dof(H1, H2, H3, H4)["roll"])) > 10
+    assert _up_dot(H1, H2, H3, H4) > 0                     # still fin-up
+    out = ru.enforce_upright(H1, H2, H3, H4)
+    for a, b in zip(out, (H1, H2, H3, H4)):
+        assert np.allclose(a, b)                           # untouched

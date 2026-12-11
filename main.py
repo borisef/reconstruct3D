@@ -93,6 +93,8 @@ DEFAULT_ALGO_PARAMS = {
     "input_noisy": True,              # solve from Noisy_GT (else GT)
     "head_tail_solution": "#1",       # see HEAD_TAIL_OPTIONS
     "velocity_source": "vel_vec",     # see VELOCITY_OPTIONS
+    "fix_flip": True,                 # fix inverted (upside-down) solutions
+                                      # (planar up/down ambiguity); ru.enforce_upright
     # --- joint solvers: measurement noise model --------------------------
     "sigma_px": JOINT_SIGMA_PX,       # keypoint noise [px]
     "sigma_V_deg": JOINT_SIGMA_V_DEG, # velocity-direction noise [deg]
@@ -176,6 +178,7 @@ def algo_params(doc=None, override=None):
     if p["loss"] not in LOSS_OPTIONS:
         raise ValueError(f"loss must be one of {LOSS_OPTIONS}, got {p['loss']!r}")
     p["input_noisy"] = bool(p["input_noisy"])
+    p["fix_flip"] = bool(p["fix_flip"])
     try:
         for k in _REQUIRED_FLOAT_PARAMS:
             p[k] = float(p[k])
@@ -408,6 +411,11 @@ def solve_document(doc, params=None, weights=None):
         else:  # "Average"
             P1, P2 = 0.5 * (P1_s1 + P1_s2), 0.5 * (P2_s1 + P2_s2)
         P3, P4 = ru.wings_solution(u3, v3, u4, v4, V, D)
+
+    # Resolve the planar up/down (wing-tilt) ambiguity so the aircraft is never
+    # reconstructed upside-down; applies to every head/tail method.
+    if p["fix_flip"]:
+        P1, P2, P3, P4 = ru.enforce_upright(P1, P2, P3, P4)
 
     c3d = doc["Coordinates_3D"]
     c3d["P1_tail"]["Computed"] = aio.vec3(P1)

@@ -11,7 +11,7 @@ import aircraft_io as aio
 import reconstruction_utils as ru
 import main as algo
 import trajectory_filter as tf
-from viewer import AircraftViewer
+from viewer import AircraftViewer, FILT, COLUMNS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INPUT = os.path.join(ROOT, "inputs", "aircraft_input.json")
@@ -67,6 +67,7 @@ def test_filter_params_defaults():
     p = tf.filter_params()
     assert p["method"] == "kalman"
     assert p["channels"] == "x,y,z,yaw,pitch,roll"
+    assert p["geometry_mode"] == "constant"       # rigid body by default
     assert isinstance(p["window_size"], int)
 
 
@@ -81,6 +82,9 @@ def test_filter_params_channels_normalised():
     {"window_size": 2, "poly_degree": 2},     # window must exceed degree
     {"dt_seconds": 0},
     {"meas_noise_pos_m": -1},
+    {"geometry_mode": "nope"},
+    {"meas_noise_geom": -1},
+    {"process_noise_geom": -1},
 ])
 def test_filter_params_rejects_bad(bad):
     with pytest.raises(ValueError):
@@ -143,13 +147,84 @@ def test_reproject_toggle_off_skips_pixels():
 
 
 def test_noiseless_filtered_matches_computed():
-    # A pure constant-acceleration track with no gaps and no noise: filtering
-    # must not move the accepted poses appreciably.
+    # A pure constant-acceleration track with no gaps and no noise: the causal
+    # trailing-window poly reproduces the (quadratic) centre exactly every frame.
     docs, truth, _ = _const_accel_scenario(n=20, gap=(), noise=0.0)
     res = tf.filter_scenario(docs, {"method": "poly", "window_size": 5,
                                     "poly_degree": 2})
     for i, b in enumerate(res):
         assert np.linalg.norm(np.array(b["xyz"]) - truth[i]) < 1e-6
+
+
+# --------------------------------------------------------------------------- #
+# causality (forward-only): no frame may use a later frame
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("params", [
+    {"method": "kalman"},
+    {"method": "poly", "window_size": 7},
+    {"method": "kalman", "geometry_mode": "constant"},
+    {"method": "kalman", "geometry_mode": "filter"},
+    {"method": "poly", "geometry_mode": "per_frame", "window_size": 5},
+])
+def test_causal_no_future_dependence(params):
+    base, _, _ = _const_accel_scenario(n=25, gap=(10, 11), noise=0.2, seed=5)
+    d1 = copy.deepcopy(base)
+    tf.filter_scenario(d1, params)
+    early = {k: list(d1[5]["Filtered"]["coords_3d"][k]) for k in aio.KEYPOINTS_3D}
+    # corrupt a LATER frame (index 20) by translating its aircraft far away
+    # (keeps a valid rigid body, but a big change later in time) and re-filter
+    d2 = copy.deepcopy(base)
+    for k in aio.KEYPOINTS_3D:
+        e = d2[20]["Coordinates_3D"][k]["Computed"]
+        d2[20]["Coordinates_3D"][k]["Computed"] = \
+            aio.vec3([e["X"] + 500.0, e["Y"] + 500.0, e["Z"]])
+    tf.filter_scenario(d2, params)
+    for k in aio.KEYPOINTS_3D:
+        assert np.allclose(early[k], d2[5]["Filtered"]["coords_3d"][k]), params
+
+
+# --------------------------------------------------------------------------- #
+# geometry filtering (rigid body)
+# --------------------------------------------------------------------------- #
+def _rigid_noisy_scenario(n=40, seed=0, bl=10.0, sp=12.0, cr=0.45):
+    rng = np.random.default_rng(seed)
+    docs = []
+    for i in range(n):
+        c = np.array([i * 0.5, -2 + 0.1 * i, 120 - 0.3 * i])
+        docs.append(_doc_from_pose(
+            c, [10 + 0.2 * i, -3.0, 2.0],
+            body_len=bl + rng.normal(0, 0.5),
+            span=sp + rng.normal(0, 2.0),          # noisy wing span
+            cross=cr + rng.normal(0, 0.05)))
+    return docs, (bl, sp, cr)
+
+
+def _filtered_span_series(docs):
+    out = []
+    for d in docs:
+        c3 = {k: {"Computed": aio.vec3(d["Filtered"]["coords_3d"][k])}
+              for k in aio.KEYPOINTS_3D}
+        out.append(algo.aircraft_stats({"Coordinates_3D": c3},
+                                       "Computed")["wing_span"])
+    return np.array(out)
+
+
+def test_geometry_constant_more_stable_and_accurate():
+    docs, (bl, sp, cr) = _rigid_noisy_scenario()
+    dC = copy.deepcopy(docs)
+    tf.filter_scenario(dC, {"geometry_mode": "constant"})
+    dP = copy.deepcopy(docs)
+    tf.filter_scenario(dP, {"geometry_mode": "per_frame"})
+    sC, sP = _filtered_span_series(dC), _filtered_span_series(dP)
+    # constant mode: far less frame-to-frame variation and closer to true span
+    assert sC.std() < 0.3 * sP.std()
+    assert np.mean(np.abs(sC - sp)) < np.mean(np.abs(sP - sp))
+
+
+def test_geometry_filter_mode_runs():
+    docs, _ = _rigid_noisy_scenario(n=20)
+    res = tf.filter_scenario(docs, {"geometry_mode": "filter"})
+    assert all(b is not None for b in res)
 
 
 # --------------------------------------------------------------------------- #
@@ -224,10 +299,11 @@ def test_scenario_results_renders_with_filter(viewer):
     s = viewer._scenario_error_series()
     assert "filtered" in s
     viewer._on_view("Scenario results")   # must not raise with the overlay
-    # the aggregate stats box must report the filtered trajectory + 3-way wins
-    box = " ".join(t.get_text() for t in viewer._ax_sc2d.texts)
+    # The stats moved to the report view; the results plot no longer boxes them.
+    viewer._on_view("Scenario: Report")
+    box = " ".join(t.get_text() for t in viewer.ax.texts)
     assert "2D filtered" in box and "filt<comp" in box
-    assert "noisy  wins" in box and "comp   wins" in box
+    assert "noisy wins" in box and "comp  wins" in box
 
 
 def test_filtcmp_is_a_grid_variant(viewer):
@@ -272,13 +348,90 @@ def test_scenario_dims_view_renders(viewer):
     _load_mini_scenario(viewer)
     viewer._on_solve_all(None)
     s = viewer._scenario_dims_series()
-    assert s is not None and {"bl_c", "ws_c", "al_c"} <= set(s)
+    # Now carries predicted values AND the GT reference for each dimension.
+    assert s is not None
+    assert {"bl_c", "ws_c", "al_c", "bl_gt", "ws_gt", "al_gt"} <= set(s)
     viewer._on_filter_all(None)
     s = viewer._scenario_dims_series()
     assert s["filtered"] is True
     viewer._on_view("Scenario: Dimensions")       # must not raise
-    box = " ".join(t.get_text() for t in viewer._ax_sc2d.texts)
-    assert "BodyLength" in box and "WingsSpan" in box and "Alpha" in box
+    # Each panel carries a horizontal GT reference line labelled "GT ...".
+    labels = [t.get_text() for ax in (viewer._ax_sc2d, viewer._ax_sc3d,
+                                      viewer._ax_scang)
+              for t in ax.get_legend().get_texts()]
+    assert any(t.startswith("GT") for t in labels)
+
+
+def _set_variant_cells(viewer, variant, on):
+    for c, (_k, kind, _l) in enumerate(COLUMNS):
+        if kind in ("2D", "3D"):
+            viewer.visible[(c, variant)] = bool(on) and \
+                viewer._cell_enabled(c, variant)
+
+
+def test_scenario_results_curves_follow_grid(viewer):
+    _load_mini_scenario(viewer)
+    viewer._on_solve_all(None)                 # auto-shows Computed
+    viewer._on_filter_all(None)                # auto-shows FiltCmp
+    viewer._on_view("Scenario results")
+
+    def labels():
+        return set(viewer._ax_sc2d.get_legend_handles_labels()[1]) \
+            | set(viewer._ax_sc3d.get_legend_handles_labels()[1]) \
+            | set(viewer._ax_scang.get_legend_handles_labels()[1]) \
+            | set(viewer._ax_scroll.get_legend_handles_labels()[1])
+
+    both = labels()
+    assert "Computed → GT" in both and "Filtered → GT" in both
+    assert "Noisy_GT → GT (baseline)" in both
+    # Roll lives in its own (4th) panel now.
+    assert "roll" in both and "Filtered roll → GT" in both
+    assert viewer._ax_scroll.get_visible()
+
+    # Toggle the Cmp row off -> all Computed curves vanish, Filtered stays.
+    _set_variant_cells(viewer, "Computed", False)
+    viewer.render()
+    off_c = labels()
+    assert "Computed → GT" not in off_c and "Computed → GT (3D)" not in off_c
+    assert "body angle (yaw+pitch)" not in off_c
+    assert "Filtered → GT" in off_c
+    assert "Noisy_GT → GT (baseline)" in off_c     # baseline is always drawn
+
+    # Toggle the Filt row off too -> filtered curves vanish, baseline remains.
+    _set_variant_cells(viewer, FILT, False)
+    viewer.render()
+    off_both = labels()
+    assert "Filtered → GT" not in off_both
+    assert "Filtered body → GT" not in off_both
+    assert "Noisy_GT → GT (baseline)" in off_both
+
+
+def test_scenario_dims_curves_follow_grid(viewer):
+    _load_mini_scenario(viewer)
+    viewer._on_solve_all(None)
+    viewer._on_filter_all(None)
+    viewer._on_view("Scenario: Dimensions")
+
+    def labels():
+        return set(viewer._ax_sc2d.get_legend_handles_labels()[1])
+
+    assert "Computed" in labels() and "Filtered" in labels()
+    _set_variant_cells(viewer, "Computed", False)
+    viewer.render()
+    assert "Computed" not in labels() and "Filtered" in labels()
+    assert any(t.startswith("GT") for t in labels())   # GT line always drawn
+
+
+def test_scenario_report_view_renders(viewer):
+    _load_mini_scenario(viewer)
+    viewer._on_solve_all(None)
+    viewer._on_filter_all(None)
+    viewer._on_view("Scenario: Report")            # must not raise
+    txt = " ".join(t.get_text() for t in viewer.ax.texts)
+    # Error means + both who-wins tallies + dimension errors all live here now.
+    assert "BodyLength" in txt and "WingsSpan" in txt and "Alpha" in txt
+    assert "WHO WINS 2D" in txt and "WHO WINS 3D" in txt
+    assert "2D beats noise" in txt
 
 
 def test_solve_all_clears_stale_filter(viewer):

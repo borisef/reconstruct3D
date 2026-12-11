@@ -140,11 +140,12 @@ FIN_FRACTION = 0.20
 
 VIEW_OPTIONS = ["2D", "Pinhole (scheme)", "3D interactive", "3D results",
                 "2D results", "Scenario results", "Scenario: Dimensions",
-                "Change GT"]
+                "Scenario: Report", "Change GT"]
 VIEW_KEY = {"2D": "2D", "Pinhole (scheme)": "pinhole", "3D interactive": "3d",
             "3D results": "results", "2D results": "results2d",
             "Scenario results": "scenario_results",
-            "Scenario: Dimensions": "scenario_dims", "Change GT": "edit"}
+            "Scenario: Dimensions": "scenario_dims",
+            "Scenario: Report": "scenario_report", "Change GT": "edit"}
 
 # ----- Pinhole-scheme geometry (view b) ------------------------------------ #
 # The real configuration (narrow FOV, small aircraft, huge range) cannot be
@@ -777,6 +778,23 @@ class AircraftViewer:
     def _is_visible(self, key, kind, variant):
         return self._cell_checked(self._col_index(key, kind), variant)
 
+    def _variant_curve_visible(self, variant):
+        """True if any keypoint cell for ``variant`` is checked in the Show grid.
+
+        The scenario error/dimension plots draw one aggregate curve per variant
+        (no per-keypoint split), so a whole-variant flag gates them: toggling the
+        Cmp or Filt row in the grid shows/hides that variant's error curve.
+        """
+        return any(kind in ("2D", "3D") and self._cell_checked(c, variant)
+                   for c, (_k, kind, _lbl) in enumerate(COLUMNS))
+
+    @staticmethod
+    def _legend_if_labeled(ax, loc="upper right", fontsize=8):
+        """Draw a legend only if the axes has labelled artists (avoids the
+        "No artists with labels" warning when every curve is toggled off)."""
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc=loc, fontsize=fontsize)
+
     # --------------------------------------------------------------- data #
     def point2d(self, element, variant):
         if variant == FILT:
@@ -881,14 +899,17 @@ class AircraftViewer:
         self.ax = self.fig.add_axes(AXES_RECT)
         self.ax3d = self.fig.add_axes(AXES_RECT, projection="3d")
         self.ax3d.set_visible(False)
-        # Scenario-results view: three stacked time-series axes (px, metres,
-        # degrees over frames) sharing the main plotting region, hidden until
-        # that view is selected.
+        # Scenario-results view: four stacked time-series axes (2D px, 3D m,
+        # body-angle deg, roll deg over frames) sharing the main plotting region,
+        # hidden until that view is selected. The Scenario: Dimensions view
+        # reuses the first three (BodyLength / WingsSpan / Alpha).
         x, _, w, _ = AXES_RECT
-        self._ax_sc2d = self.fig.add_axes([x, 0.67, w, 0.26])   # 2D error (px)
-        self._ax_sc3d = self.fig.add_axes([x, 0.37, w, 0.20])   # 3D error (m)
-        self._ax_scang = self.fig.add_axes([x, 0.07, w, 0.20])  # attitude (°)
-        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang):
+        self._ax_sc2d = self.fig.add_axes([x, 0.71, w, 0.20])   # 2D error (px)
+        self._ax_sc3d = self.fig.add_axes([x, 0.50, w, 0.17])   # 3D error (m)
+        self._ax_scang = self.fig.add_axes([x, 0.29, w, 0.17])  # body angle (°)
+        self._ax_scroll = self.fig.add_axes([x, 0.08, w, 0.17])  # roll (°)
+        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang,
+                  self._ax_scroll):
             a.set_visible(False)
 
         # Free the arrow keys from matplotlib's default back/forward bindings so
@@ -957,7 +978,7 @@ class AircraftViewer:
         # Noise target: which Noisy_GT block the Noise Up/Down buttons act on.
         self.fig.text(0.097, 0.400, "Noise target", fontsize=8,
                       fontweight="bold")
-        ax_nt = self.fig.add_axes([0.097, 0.297, 0.078, 0.100])
+        ax_nt = self.fig.add_axes([0.097, 0.297, 0.050, 0.100])
         ax_nt.set_facecolor("#f2f2f2")
         self._noise_radio = RadioButtons(ax_nt, list(NOISE_PARAMS),
                                          active=0)
@@ -967,21 +988,21 @@ class AircraftViewer:
 
         # Set Algo Params / Set Weights: stacked to the right of the Noise-target
         # radio, with the ShowWeights checkbox beside Set Weights.
-        ax_prm = self.fig.add_axes([0.182, 0.388, 0.081, 0.048])
+        ax_prm = self.fig.add_axes([0.156, 0.388, 0.081, 0.048])
         self._btn_params = Button(ax_prm, "Set Algo Params")
         self._btn_params.on_clicked(self._on_set_params)
 
-        ax_wts = self.fig.add_axes([0.182, 0.336, 0.081, 0.048])
+        ax_wts = self.fig.add_axes([0.156, 0.336, 0.081, 0.048])
         self._btn_weights = Button(ax_wts, "Set Weights")
         self._btn_weights.on_clicked(self._on_set_weights)
 
         # Set Filter Params: to the right of Set Algo Params (temporal filtering).
-        ax_fprm = self.fig.add_axes([0.267, 0.388, 0.081, 0.048])
+        ax_fprm = self.fig.add_axes([0.241, 0.388, 0.081, 0.048])
         self._btn_filter_params = Button(ax_fprm, "Set Filter Params")
         self._btn_filter_params.on_clicked(self._on_set_filter_params)
 
         # ShowWeights: overlay per-keypoint weights in the 2D views.
-        ax_showw = self.fig.add_axes([0.267, 0.333, 0.093, 0.052])
+        ax_showw = self.fig.add_axes([0.241, 0.333, 0.093, 0.052])
         ax_showw.set_facecolor("none")
         self._showw_check = CheckButtons(ax_showw, ["ShowWeights"],
                                          [self.show_weights])
@@ -1545,10 +1566,10 @@ class AircraftViewer:
 
     def _filter_params_text(self):
         f = self.filter_params
-        if f["method"] == "kalman":
-            return f"kalman, channels [{f['channels']}]"
-        return (f"poly deg{f['poly_degree']} win{f['window_size']}, "
-                f"channels [{f['channels']}]")
+        base = ("kalman" if f["method"] == "kalman"
+                else f"poly deg{f['poly_degree']} win{f['window_size']}")
+        return (f"{base}, channels [{f['channels']}], "
+                f"geom {f['geometry_mode']}")
 
     def _on_set_filter_params(self, _event):
         """Set Filter Params button: pop the form, keep the result."""
@@ -1725,9 +1746,10 @@ class AircraftViewer:
         """Modal trajectory-filter form; returns a params dict or None.
 
         Lists every ``trajectory_filter`` parameter: the method combo
-        (kalman / poly), the channels to filter, dt, the Kalman noise terms, the
-        polynomial window/degree and the three behaviour toggles. Opens
-        pre-filled with the current filter params and validates before closing.
+        (kalman / poly), the geometry_mode combo (constant / filter / per_frame),
+        the channels to filter, dt, the Kalman noise terms, the polynomial
+        window/degree, the geometry noise terms and the three behaviour toggles.
+        Opens pre-filled with the current filter params and validates on OK.
         """
         try:
             import tkinter as tk
@@ -1756,6 +1778,14 @@ class AircraftViewer:
         method.set(cur["method"])
         row += 1
 
+        ttk.Label(frm, text="geometry_mode").grid(row=row, column=0, sticky="w",
+                                                  pady=(6, 0))
+        geometry = ttk.Combobox(frm, state="readonly",
+                                values=tf.GEOMETRY_MODES, width=12)
+        geometry.grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
+        geometry.set(cur["geometry_mode"])
+        row += 1
+
         ttk.Label(frm, text="channels (comma)").grid(row=row, column=0,
                                                      sticky="w", pady=(6, 0))
         chan_var = tk.StringVar(win, cur["channels"])
@@ -1773,6 +1803,8 @@ class AircraftViewer:
             ("init_cov", "init_cov (kalman)"),
             ("window_size", "window_size (poly)"),
             ("poly_degree", "poly_degree (poly)"),
+            ("process_noise_geom", "process_noise_geom (geom filter)"),
+            ("meas_noise_geom", "meas_noise_geom (geom filter)"),
         ]
         for key, label in fields:
             ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w",
@@ -1797,7 +1829,8 @@ class AircraftViewer:
         result = {}
 
         def _ok():
-            params = {"method": method.get(), "channels": chan_var.get().strip()}
+            params = {"method": method.get(), "channels": chan_var.get().strip(),
+                      "geometry_mode": geometry.get()}
             for key, var in entries.items():
                 params[key] = var.get().strip()
             for key, var in bools.items():
@@ -1873,7 +1906,7 @@ class AircraftViewer:
         """Modal algorithm-parameters form; returns a params dict or None.
 
         Parameters: the "Input Type: Noisy" checkbox, the "Head/Tail solution"
-        dropdown (#1 / #2 / Average / Joint with wings / joint constrained), the
+        dropdown (#1 / #2 / Joint with wings / joint constrained), the
         "Velocity" dropdown (vel_vec / corrected_by_2D_vel_vec), and -- in the
         "Joint-solver parameters" box -- the noise model (sigma_px, sigma_V_deg)
         and every "joint constrained" knob: the shape/ratio/size/alpha bounds,
@@ -1908,12 +1941,19 @@ class AircraftViewer:
         noisy = tk.BooleanVar(win)
         noisy.set(bool(cur["input_noisy"]))
         ttk.Checkbutton(frm, text="Input Type: Noisy", variable=noisy) \
-            .grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
+            .grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        fix_flip = tk.BooleanVar(win)
+        fix_flip.set(bool(cur.get("fix_flip", True)))
+        ttk.Checkbutton(frm, text="Fix flip (no inverted solutions)",
+                        variable=fix_flip) \
+            .grid(row=0, column=1, sticky="w", pady=(0, 8))
 
         ttk.Label(frm, text="Head/Tail solution:") \
             .grid(row=1, column=0, sticky="w")
         combo = ttk.Combobox(frm, state="readonly",
-                             values=algo.HEAD_TAIL_OPTIONS, width=20)
+                             values=[o for o in algo.HEAD_TAIL_OPTIONS
+                                     if o != "Average"], width=20)
         combo.grid(row=1, column=1, sticky="w", padx=(8, 0))
         combo.set(cur["head_tail_solution"])     # open on the last choice
 
@@ -1977,6 +2017,7 @@ class AircraftViewer:
 
         def _ok():
             params = {"input_noisy": bool(noisy.get()),
+                      "fix_flip": bool(fix_flip.get()),
                       "head_tail_solution": combo.get(),
                       "velocity_source": vel.get(),
                       "loss": loss.get()}
@@ -2198,7 +2239,8 @@ class AircraftViewer:
         self._update_reject_banner()
         # The scenario-results view owns its own stacked axes; keep them hidden
         # for every other view.
-        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang):
+        for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang,
+                  self._ax_scroll):
             a.set_visible(False)
         if self.view == "scenario_results":
             self.ax.set_visible(False)
@@ -2209,6 +2251,12 @@ class AircraftViewer:
             self.ax.set_visible(False)
             self.ax3d.set_visible(False)
             self._render_scenario_dims()
+            return
+        if self.view == "scenario_report":
+            self.ax3d.set_visible(False)
+            self.ax.set_visible(True)
+            self.ax.clear()
+            self._render_scenario_report()
             return
         if self.view in ("3d", "edit", "results"):
             self.ax.set_visible(False)
@@ -2542,7 +2590,7 @@ class AircraftViewer:
 
     # ----------------------------------- scenario-results interaction #
     def _scn_axes(self):
-        return (self._ax_sc2d, self._ax_sc3d, self._ax_scang)
+        return (self._ax_sc2d, self._ax_sc3d, self._ax_scang, self._ax_scroll)
 
     def _on_scn_press(self, event):
         """Scenario-results: start a drag/click, or reset on double-click."""
@@ -2602,12 +2650,18 @@ class AircraftViewer:
                 zorder=5, label=("rejected" if label else None))
 
     def _render_scenario_results(self):
-        """Error over the whole scenario: 2D (Computed-vs-GT and the Noisy-vs-GT
-        baseline, px) on top, 3D (Computed-vs-GT, m) in the middle, attitude
-        error (body-axis yaw+pitch and roll, deg) at the bottom. "joint
-        constrained" rejected frames are shaded red across all three."""
-        ax2d, ax3d, axang = self._ax_sc2d, self._ax_sc3d, self._ax_scang
-        for a in (ax2d, ax3d, axang):
+        """Error over the whole scenario in four stacked panels: 2D (Computed-vs-
+        GT and the Noisy-vs-GT baseline, px), 3D (Computed-vs-GT, m), body-axis
+        angle (yaw+pitch, deg) and roll (deg). "joint constrained" rejected
+        frames are shaded red across all panels."""
+        ax2d, ax3d = self._ax_sc2d, self._ax_sc3d
+        axang, axroll = self._ax_scang, self._ax_scroll
+        x, _, w, _ = AXES_RECT                      # four-panel stack
+        ax2d.set_position([x, 0.71, w, 0.20])
+        ax3d.set_position([x, 0.50, w, 0.17])
+        axang.set_position([x, 0.29, w, 0.17])
+        axroll.set_position([x, 0.08, w, 0.17])
+        for a in (ax2d, ax3d, axang, axroll):
             a.clear()
             a.set_visible(True)
 
@@ -2615,6 +2669,7 @@ class AircraftViewer:
         if s is None:
             ax3d.set_visible(False)
             axang.set_visible(False)
+            axroll.set_visible(False)
             ax2d.set_axis_off()
             msg = ("Load a scenario (Load Scenario)" if self._scenario is None
                    else "Press Solve All to compute the scenario")
@@ -2623,101 +2678,76 @@ class AircraftViewer:
             return
 
         frames = s["frames"]
+        # The Cmp / Filt grid rows gate their aggregate curves; toggling a row
+        # shows/hides it. The Noisy_GT baseline is always drawn as a reference.
+        show_c = self._variant_curve_visible("Computed")
+        show_f = self._variant_curve_visible(FILT)
 
         ax2d.plot(frames, s["e2d_n"], color=SCN_NOISY, lw=1.4,
                   label="Noisy_GT → GT (baseline)")
-        ax2d.plot(frames, s["e2d_c"], color=SCN_COMPUTED, lw=1.6,
-                  label="Computed → GT")
-        self._mark_rejected_frames(ax2d, frames, s["reject"], s["e2d_c"],
-                                   label=True)
-        self._plot_filtered_series(ax2d, s, "e2d")
+        if show_c:
+            ax2d.plot(frames, s["e2d_c"], color=SCN_COMPUTED, lw=1.6,
+                      label="Computed → GT")
+            self._mark_rejected_frames(ax2d, frames, s["reject"], s["e2d_c"],
+                                       label=True)
+        if show_f:
+            self._plot_filtered_series(ax2d, s, "e2d")
         ax2d.set_ylabel("2D error (px)")
         ax2d.set_title("Scenario results — mean error per frame   "
                        "(drag: zoom · click: go to frame · double-click: reset)",
                        fontsize=10)
         ax2d.grid(True, linestyle=":", alpha=0.4)
-        ax2d.legend(loc="upper right", fontsize=8)
+        self._legend_if_labeled(ax2d)
         ax2d.tick_params(labelbottom=False)
 
-        ax3d.plot(frames, s["e3d"], color=SCN_3D, lw=1.6,
-                  label="Computed → GT (3D)")
-        self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
-                                   label=True)
-        self._plot_filtered_series(ax3d, s, "e3d")
+        if show_c:
+            ax3d.plot(frames, s["e3d"], color=SCN_3D, lw=1.6,
+                      label="Computed → GT (3D)")
+            self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
+                                       label=True)
+        if show_f:
+            self._plot_filtered_series(ax3d, s, "e3d")
         ax3d.set_ylabel("3D error (m)")
         ax3d.grid(True, linestyle=":", alpha=0.4)
-        ax3d.legend(loc="upper right", fontsize=8)
+        self._legend_if_labeled(ax3d)
         ax3d.tick_params(labelbottom=False)
 
-        axang.plot(frames, s["body_angle"], color=SCN_BODYANG, lw=1.6,
-                   label="body angle (yaw+pitch)")
-        axang.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
-        self._mark_rejected_frames(axang, frames, s["reject"], s["body_angle"],
-                                   label=True)
-        self._plot_filtered_series(axang, s, "body_angle")
-        axang.set_ylabel("attitude err (°)")
-        axang.set_xlabel("frame")
+        # Body-axis angle (yaw+pitch) panel.
+        if show_c:
+            axang.plot(frames, s["body_angle"], color=SCN_BODYANG, lw=1.6,
+                       label="body angle (yaw+pitch)")
+            self._mark_rejected_frames(axang, frames, s["reject"],
+                                       s["body_angle"], label=True)
+        if show_f:
+            self._plot_filtered_series(axang, s, "body_angle",
+                                       label="Filtered body → GT",
+                                       pred_label="filtered (predicted)")
+        axang.set_ylabel("body angle err (°)")
         axang.grid(True, linestyle=":", alpha=0.4)
-        axang.legend(loc="upper right", fontsize=8)
+        self._legend_if_labeled(axang)
+        axang.tick_params(labelbottom=False)
 
-        # Aggregate box (NaN frames -- missing noisy/3D/attitude -- ignored).
-        n = len(frames)
-        beat = int(np.sum(s["e2d_c"] < s["e2d_n"]))   # frames computed beats noise
-        rows = [
-            f"frames solved : {n}",
-            f"2D computed   : {np.nanmean(s['e2d_c']):6.2f} px (mean)",
-            f"2D noisy base : {np.nanmean(s['e2d_n']):6.2f} px (mean)",
-            f"3D computed   : {np.nanmean(s['e3d']):6.3f} m  (mean)",
-            f"body angle    : {np.nanmean(s['body_angle']):6.2f} °  (mean)",
-            f"roll          : {np.nanmean(s['roll']):6.2f} °  (mean)",
-            f"2D beats noise: {beat}/{n} frames",
-        ]
-        # After Filter All: report the filtered trajectory too, and how often it
-        # beats the noisy baseline and the raw Computed solution (paired on the
-        # accepted frames; the filtered mean also folds in the filled gaps).
-        f = s.get("filtered")
-        if f is not None:
-            fmap2 = dict(zip(f["frames"], f["e2d"]))
-            fmap3 = dict(zip(f["frames"], f["e3d"]))
-            fe2 = np.array([fmap2.get(int(fr), np.nan) for fr in frames])
-            fe3 = np.array([fmap3.get(int(fr), np.nan) for fr in frames])
-            beat_fn = int(np.sum(fe2 < s["e2d_n"]))      # filtered beats noise
-            beat_fc = int(np.sum(fe2 < s["e2d_c"]))      # filtered beats Computed
-            beat_fc3 = int(np.sum(fe3 < s["e3d"]))       # filtered beats Computed (3D)
-            rows += [
-                f"2D filtered   : {np.nanmean(f['e2d']):6.2f} px (mean)",
-                f"3D filtered   : {np.nanmean(f['e3d']):6.3f} m  (mean)",
-                f"2D filt<noise : {beat_fn}/{n} frames",
-                f"2D filt<comp  : {beat_fc}/{n} frames",
-                f"3D filt<comp  : {beat_fc3}/{n} frames",
-            ]
-            # 3-way per-frame winner (smallest 2D error): which of noisy /
-            # filtered / computed is closest to GT. Percentages sum to 100%
-            # over the frames where all three are defined.
-            stack = np.vstack([s["e2d_n"], fe2, s["e2d_c"]])
-            valid = np.all(np.isfinite(stack), axis=0)
-            nv = int(valid.sum())
-            if nv:
-                win = np.argmin(stack[:, valid], axis=0)
-                pct = [100.0 * int(np.sum(win == i)) / nv for i in range(3)]
-                rows += [
-                    "— who wins (2D, closest to GT) —",
-                    f"noisy  wins   : {pct[0]:5.1f}%",
-                    f"filt   wins   : {pct[1]:5.1f}%",
-                    f"comp   wins   : {pct[2]:5.1f}%",
-                ]
-        # "joint constrained" only: how many frames the verdict rejected.
-        if s.get("has_verdict"):
-            rej_n = int(np.sum(s["reject"]))
-            rows.append(f"rejected      : {rej_n}/{n} frames")
-        txt = "\n".join(rows)
-        ax2d.text(0.01, 0.03, txt, transform=ax2d.transAxes, va="bottom",
-                  ha="left", fontsize=8, family="monospace", color="#222222",
-                  bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
-                            edgecolor="#888888", alpha=0.9))
+        # Roll panel (separate, since roll and body-pointing errors differ in
+        # scale and in how the filter behaves on each).
+        if show_c:
+            axroll.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
+            self._mark_rejected_frames(axroll, frames, s["reject"], s["roll"],
+                                       label=True)
+        if show_f:
+            self._plot_filtered_series(axroll, s, "roll", color=SCN_ROLL,
+                                       label="Filtered roll → GT",
+                                       pred_label="filtered (predicted)")
+        axroll.set_ylabel("roll err (°)")
+        axroll.set_xlabel("frame")
+        axroll.grid(True, linestyle=":", alpha=0.4)
+        self._legend_if_labeled(axroll)
 
-        # Current-frame marker (click selects it) across all three plots.
-        for a in (ax2d, ax3d, axang):
+        # (All aggregate statistics -- means, beats-noise and the who-wins
+        # tallies -- now live in the dedicated "Scenario: Report" view, which
+        # keeps these plots uncluttered.)
+
+        # Current-frame marker (click selects it) across all four panels.
+        for a in (ax2d, ax3d, axang, axroll):
             a.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
                       alpha=0.6, zorder=4)
 
@@ -2737,49 +2767,53 @@ class AircraftViewer:
 
             _yfit(ax2d, s["e2d_c"], s["e2d_n"])
             _yfit(ax3d, s["e3d"])
-            _yfit(axang, s["body_angle"], s["roll"])
+            _yfit(axang, s["body_angle"])
+            _yfit(axroll, s["roll"])
 
-    def _plot_filtered_series(self, ax, s, key):
+    def _plot_filtered_series(self, ax, s, key, color=SCN_FILTERED,
+                              label="Filtered → GT", pred_label="filtered (predicted)"):
         """Overlay the Filtered-vs-GT error for ``key`` on a scenario subplot.
 
         Plotted on the filter's own frame axis (which includes the filled
         rejected frames) with hollow markers on the predicted frames, so the
-        gap-filling is visible against the Computed line.
+        gap-filling is visible against the Computed line. ``color`` / ``label``
+        let a panel carry more than one filtered series (e.g. the attitude panel
+        overlays both the filtered body-angle and the filtered roll error).
         """
         f = s.get("filtered")
         if not f:
             return
         ff, fy = f["frames"], f[key]
-        ax.plot(ff, fy, color=SCN_FILTERED, lw=1.6, ls="--",
-                label="Filtered → GT")
+        ax.plot(ff, fy, color=color, lw=1.6, ls="--", label=label)
         pred = f["pred"]
         if pred.any():
             ax.plot(ff[pred], fy[pred], linestyle="none", marker="o",
                     markersize=5, markerfacecolor="none",
-                    markeredgecolor=SCN_FILTERED, markeredgewidth=1.4,
-                    label="filtered (predicted)")
+                    markeredgecolor=color, markeredgewidth=1.4,
+                    label=pred_label)
 
     # ----------------------------------- scenario dimensions results #
     def _scenario_dims_series(self):
-        """Per-frame dimension errors (BodyLength, WingsSpan, Alpha/cross) of the
-        Computed and Filtered reconstructions vs GT, or None.
+        """Per-frame dimension *values* (BodyLength, WingsSpan, Alpha/cross) of
+        the Computed and Filtered reconstructions plus the GT reference, or None.
 
         Reuses ``main.aircraft_stats`` for the geometry of each variant; the
         filtered geometry comes from the ``doc["Filtered"]`` keypoints (via
-        ``_filtered_doc``). ``bl_*`` = body-length error (m), ``ws_*`` =
-        wing-span error (m), ``al_*`` = cross/alpha error (0..1, tail..nose),
-        with ``_c`` = Computed and ``_f`` = Filtered. NaN where a variant has no
-        geometry for that frame (e.g. a rejected frame has no Computed).
+        ``_filtered_doc``). ``bl_*`` = body length (m), ``ws_*`` = wing span (m),
+        ``al_*`` = cross/alpha (0..1, tail..nose), with ``_c`` = Computed, ``_f``
+        = Filtered and ``_gt`` = GT. NaN where a variant has no geometry for that
+        frame (e.g. a rejected frame has no Computed). Per-frame errors are
+        derived from these values by the report (abs value - GT).
         """
         if self._scenario is None:
             return None
         filtered = bool(self._scenario.get("filtered"))
-        cols = {k: [] for k in ("frames", "bl_c", "bl_f", "ws_c", "ws_f",
-                                "al_c", "al_f", "reject")}
+        cols = {k: [] for k in ("frames", "bl_c", "bl_f", "bl_gt",
+                                "ws_c", "ws_f", "ws_gt",
+                                "al_c", "al_f", "al_gt", "reject")}
 
-        def _err(stat, gt, key):
-            return abs(stat[key] - gt[key]) \
-                if (stat is not None and key in stat and key in gt) else np.nan
+        def _val(stat, key):
+            return stat[key] if (stat is not None and key in stat) else np.nan
 
         for i, d in enumerate(self._scenario["docs"]):
             gt = algo.aircraft_stats(d, "GT")
@@ -2791,12 +2825,15 @@ class AircraftViewer:
                 fd = self._filtered_doc(d)
                 fo = algo.aircraft_stats(fd, "Computed") if fd else None
             cols["frames"].append(i)
-            cols["bl_c"].append(_err(co, gt, "body_len"))
-            cols["bl_f"].append(_err(fo, gt, "body_len"))
-            cols["ws_c"].append(_err(co, gt, "wing_span"))
-            cols["ws_f"].append(_err(fo, gt, "wing_span"))
-            cols["al_c"].append(_err(co, gt, "cross"))
-            cols["al_f"].append(_err(fo, gt, "cross"))
+            cols["bl_c"].append(_val(co, "body_len"))
+            cols["bl_f"].append(_val(fo, "body_len"))
+            cols["bl_gt"].append(_val(gt, "body_len"))
+            cols["ws_c"].append(_val(co, "wing_span"))
+            cols["ws_f"].append(_val(fo, "wing_span"))
+            cols["ws_gt"].append(_val(gt, "wing_span"))
+            cols["al_c"].append(_val(co, "cross"))
+            cols["al_f"].append(_val(fo, "cross"))
+            cols["al_gt"].append(_val(gt, "cross"))
             rej = d.get("Rejection")
             cols["reject"].append(bool(rej.get("reject")) if rej else False)
         if not cols["frames"]:
@@ -2806,9 +2843,16 @@ class AircraftViewer:
         return out
 
     def _render_scenario_dims(self):
-        """Dimension errors over the scenario: BodyLength (m), WingsSpan (m) and
-        Alpha/cross (0..1) per frame, Computed vs Filtered against GT."""
+        """Dimension *values* over the scenario: BodyLength (m), WingsSpan (m)
+        and Alpha/cross (0..1) per frame. Each panel shows the Computed and
+        Filtered predictions scattered around a horizontal GT reference line, so
+        the spread (and how the filter tightens it) is read directly rather than
+        as an error. Mean-error statistics live in "Scenario: Report"."""
         axbl, axws, axal = self._ax_sc2d, self._ax_sc3d, self._ax_scang
+        x, _, w, _ = AXES_RECT                      # three-panel stack
+        axbl.set_position([x, 0.67, w, 0.26])
+        axws.set_position([x, 0.37, w, 0.20])
+        axal.set_position([x, 0.07, w, 0.20])
         for a in (axbl, axws, axal):
             a.clear()
             a.set_visible(True)
@@ -2825,41 +2869,33 @@ class AircraftViewer:
             return
 
         frames = s["frames"]
-        panels = [(axbl, "bl_c", "bl_f", "BodyLength err (m)"),
-                  (axws, "ws_c", "ws_f", "WingsSpan err (m)"),
-                  (axal, "al_c", "al_f", "Alpha/cross err")]
-        for ax, kc, kf, ylabel in panels:
-            ax.plot(frames, s[kc], color=SCN_COMPUTED, lw=1.6,
-                    label="Computed → GT")
-            if s["filtered"]:
-                ax.plot(frames, s[kf], color=SCN_FILTERED, lw=1.6, ls="--",
-                        label="Filtered → GT")
-            self._mark_rejected_frames(ax, frames, s["reject"], s[kc])
+        # Cmp / Filt grid rows gate their predicted-value curves here too.
+        show_c = self._variant_curve_visible("Computed")
+        show_f = self._variant_curve_visible(FILT)
+        panels = [(axbl, "bl_c", "bl_f", "bl_gt", "BodyLength (m)", "{:.2f}"),
+                  (axws, "ws_c", "ws_f", "ws_gt", "WingsSpan (m)", "{:.2f}"),
+                  (axal, "al_c", "al_f", "al_gt", "Alpha/cross", "{:.3f}")]
+        for ax, kc, kf, kg, ylabel, fmt in panels:
+            gt_mean = np.nanmean(s[kg]) if np.any(np.isfinite(s[kg])) else np.nan
+            if show_c:
+                ax.plot(frames, s[kc], color=SCN_COMPUTED, lw=1.2,
+                        label="Computed")
+                self._mark_rejected_frames(ax, frames, s["reject"], s[kc])
+            if s["filtered"] and show_f:
+                ax.plot(frames, s[kf], color=SCN_FILTERED, lw=1.2, ls="--",
+                        label="Filtered")
+            if np.isfinite(gt_mean):                 # horizontal GT reference
+                ax.axhline(gt_mean, color="#333333", lw=1.6,
+                           label="GT " + fmt.format(gt_mean))
             ax.set_ylabel(ylabel)
             ax.grid(True, linestyle=":", alpha=0.4)
-            ax.legend(loc="upper right", fontsize=8)
-        axbl.set_title("Scenario dimensions — error per frame vs GT   "
+            self._legend_if_labeled(ax)
+        axbl.set_title("Scenario dimensions — predicted value per frame vs GT   "
                        "(drag: zoom · click: go to frame · double-click: reset)",
                        fontsize=10)
         axbl.tick_params(labelbottom=False)
         axws.tick_params(labelbottom=False)
         axal.set_xlabel("frame")
-
-        # Aggregate means per algorithm.
-        def _m(key):
-            return np.nanmean(s[key]) if np.any(np.isfinite(s[key])) else np.nan
-        rows = ["dimension error (mean vs GT)", "            Computed  Filtered"]
-        labels = [("BodyLength", "bl_c", "bl_f", "m"),
-                  ("WingsSpan ", "ws_c", "ws_f", "m"),
-                  ("Alpha     ", "al_c", "al_f", "")]
-        for name, kc, kf, unit in labels:
-            fv = f"{_m(kf):8.3f}" if s["filtered"] else "     —  "
-            rows.append(f"{name}: {_m(kc):8.3f}  {fv}  {unit}")
-        axbl.text(0.01, 0.03, "\n".join(rows), transform=axbl.transAxes,
-                  va="bottom", ha="left", fontsize=8, family="monospace",
-                  color="#222222",
-                  bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
-                            edgecolor="#888888", alpha=0.9))
 
         # Current-frame marker + shared x-zoom (reuses the scenario-results zoom).
         for a in (axbl, axws, axal):
@@ -2868,15 +2904,130 @@ class AircraftViewer:
         if self._scn_xlim is not None:
             lo, hi = self._scn_xlim
             m = (frames >= lo) & (frames <= hi)
-            for ax, kc, kf, _ylabel in panels:
+            for ax, kc, kf, kg, _ylabel, _fmt in panels:
                 ax.set_xlim(lo, hi)
-                series = [s[kc]] + ([s[kf]] if s["filtered"] else [])
+                series = [s[kc], s[kg]] + ([s[kf]] if s["filtered"] else [])
                 vals = np.concatenate([np.asarray(sr, float)[m] for sr in series]) \
                     if m.any() else np.array([])
                 vals = vals[np.isfinite(vals)]
                 if vals.size:
                     pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
                     ax.set_ylim(vals.min() - pad, vals.max() + pad)
+
+    def _scenario_report_lines(self):
+        """Build the Scenario: Report text (list of lines), or None.
+
+        Gathers every aggregate statistic that used to be boxed on the Scenario
+        results / Dimensions plots: per-frame error means (2D/3D/attitude), the
+        noisy baseline and beats-noise tallies, the filtered-trajectory means,
+        the two "who wins" tallies (2D closest-to-GT among noisy/filt/comp, and
+        3D comp-vs-filt), and the per-dimension mean errors.
+        """
+        s = self._scenario_error_series()
+        if s is None:
+            return None
+        frames = s["frames"]
+        n = len(frames)
+        beat = int(np.sum(s["e2d_c"] < s["e2d_n"]))     # computed beats noise
+        rows = [
+            "RECONSTRUCTION ERROR  (Computed vs GT)",
+            f"  frames solved : {n}",
+            f"  2D computed   : {np.nanmean(s['e2d_c']):7.2f} px (mean)",
+            f"  2D noisy base : {np.nanmean(s['e2d_n']):7.2f} px (mean)",
+            f"  2D beats noise: {beat}/{n} frames",
+            f"  3D computed   : {np.nanmean(s['e3d']):7.3f} m  (mean)",
+            f"  body angle    : {np.nanmean(s['body_angle']):7.2f} °  (mean)",
+            f"  roll          : {np.nanmean(s['roll']):7.2f} °  (mean)",
+        ]
+        if s.get("has_verdict"):
+            rej_n = int(np.sum(s["reject"]))
+            rows.append(f"  rejected      : {rej_n}/{n} frames")
+
+        f = s.get("filtered")
+        if f is not None:
+            fmap2 = dict(zip(f["frames"], f["e2d"]))
+            fmap3 = dict(zip(f["frames"], f["e3d"]))
+            fe2 = np.array([fmap2.get(int(fr), np.nan) for fr in frames])
+            fe3 = np.array([fmap3.get(int(fr), np.nan) for fr in frames])
+            beat_fn = int(np.sum(fe2 < s["e2d_n"]))     # filtered beats noise
+            beat_fc = int(np.sum(fe2 < s["e2d_c"]))     # filtered beats Computed
+            beat_fc3 = int(np.sum(fe3 < s["e3d"]))      # filtered beats Computed 3D
+            rows += [
+                "",
+                "FILTERED TRAJECTORY  (Filtered vs GT)",
+                f"  2D filtered   : {np.nanmean(f['e2d']):7.2f} px (mean)",
+                f"  3D filtered   : {np.nanmean(f['e3d']):7.3f} m  (mean)",
+                f"  2D filt<noise : {beat_fn}/{n} frames",
+                f"  2D filt<comp  : {beat_fc}/{n} frames",
+                f"  3D filt<comp  : {beat_fc3}/{n} frames",
+            ]
+            # Who wins 2D: smallest 2D error among noisy / filtered / computed
+            # (percentages over frames where all three are defined, sum 100%).
+            stack = np.vstack([s["e2d_n"], fe2, s["e2d_c"]])
+            valid = np.all(np.isfinite(stack), axis=0)
+            nv = int(valid.sum())
+            if nv:
+                win = np.argmin(stack[:, valid], axis=0)
+                pct = [100.0 * int(np.sum(win == i)) / nv for i in range(3)]
+                rows += [
+                    "",
+                    f"WHO WINS 2D  (closest to GT, n={nv})",
+                    f"  noisy wins    : {pct[0]:5.1f}%",
+                    f"  filt  wins    : {pct[1]:5.1f}%",
+                    f"  comp  wins    : {pct[2]:5.1f}%",
+                ]
+            # Who wins 3D: comp vs filt (Noisy_GT carries no 3D keypoints, so
+            # there is no noisy 3D baseline -- a two-way tally, sums 100%).
+            stack3 = np.vstack([s["e3d"], fe3])
+            valid3 = np.all(np.isfinite(stack3), axis=0)
+            nv3 = int(valid3.sum())
+            if nv3:
+                win3 = np.argmin(stack3[:, valid3], axis=0)
+                pc = 100.0 * int(np.sum(win3 == 0)) / nv3
+                pf = 100.0 * int(np.sum(win3 == 1)) / nv3
+                rows += [
+                    "",
+                    f"WHO WINS 3D  (closest to GT, n={nv3})",
+                    f"  comp  wins    : {pc:5.1f}%",
+                    f"  filt  wins    : {pf:5.1f}%",
+                ]
+
+        sd = self._scenario_dims_series()
+        if sd is not None:
+            def _derr(vk, gk):
+                e = np.abs(sd[vk] - sd[gk])
+                return np.nanmean(e) if np.any(np.isfinite(e)) else np.nan
+            rows += [
+                "",
+                "DIMENSION ERROR  (mean |value - GT|)",
+                "             Computed  Filtered",
+            ]
+            dims = [("BodyLength", "bl_c", "bl_f", "bl_gt", "m"),
+                    ("WingsSpan ", "ws_c", "ws_f", "ws_gt", "m"),
+                    ("Alpha     ", "al_c", "al_f", "al_gt", "")]
+            for name, kc, kf, kg, unit in dims:
+                fv = f"{_derr(kf, kg):8.3f}" if sd["filtered"] else "     —  "
+                rows.append(f"  {name}: {_derr(kc, kg):8.3f}  {fv}  {unit}")
+        return rows
+
+    def _render_scenario_report(self):
+        """Text-only summary view: all scenario aggregate statistics in one
+        place (moved off the Scenario results / Dimensions plots)."""
+        ax = self.ax
+        ax.clear()
+        ax.set_axis_off()
+        rows = self._scenario_report_lines()
+        if rows is None:
+            msg = ("Load a scenario (Load Scenario)" if self._scenario is None
+                   else "Press Solve All to compute the scenario")
+            ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
+                    color="#555555", transform=ax.transAxes)
+            return
+        ax.text(0.02, 0.98, "\n".join(rows), transform=ax.transAxes,
+                va="top", ha="left", fontsize=11, family="monospace",
+                color="#222222",
+                bbox=dict(boxstyle="round,pad=0.6", facecolor="#f8f8f2",
+                          edgecolor="#888888", alpha=0.95))
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).

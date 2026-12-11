@@ -174,8 +174,13 @@ def run(noise_levels, alphas, n_trials=100, seed=0):
                 base = build_doc(cam, pts, V, sig_px, sig_vdeg, rng)
                 for a in ALGORITHMS:
                     doc = copy.deepcopy(base)
+                    # fix_flip off: this benchmark uses random aircraft at
+                    # arbitrary orientations (some inverted), so the "tail up"
+                    # prior would corrupt otherwise-correct solutions -- it
+                    # measures the raw solvers.
                     algo.solve_document(doc, params={"input_noisy": True,
-                                                     "head_tail_solution": a})
+                                                     "head_tail_solution": a,
+                                                     "fix_flip": False})
                     acc[a].append(sample_error(doc))
             results[(alpha, sig_px, sig_vdeg)] = acc
     return results

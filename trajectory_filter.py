@@ -11,11 +11,16 @@ a single rigid body in smooth motion and post-processes that sequence:
        the world frame -- a constant velocity / constant acceleration model
        applies directly, no extrinsics inversion needed.
     2. Filter each pose channel over the frame sequence, predicting through the
-       rejected frames to fill the gaps.  Two interchangeable estimators:
-         * ``kalman`` -- a per-channel constant-acceleration Kalman filter with a
-           Rauch-Tung-Striebel smoother (predict-only on gap frames).
-         * ``poly``   -- a sliding-window degree-N polynomial fit (the paper's
-           "power-2 polynom with N-frame window"), evaluated per frame.
+       rejected frames to fill the gaps.  All estimators are CAUSAL (forward-only:
+       frame i uses only frames <= i), as a live tracker would be.  Two choices:
+         * ``kalman`` -- a per-channel constant-acceleration forward Kalman filter
+           (predict-only on gap frames; no backward smoothing).
+         * ``poly``   -- a trailing-window degree-N polynomial fit (the paper's
+           "power-2 polynom with N-frame window"), extrapolated to each frame.
+       The rigid-body dimensions (body length, wing span, cross/alpha) are handled
+       by ``geometry_mode``: a single robust value (``constant``, default), the
+       same temporal filter (``filter``), or the raw per-frame estimate
+       (``per_frame``).
     3. Rebuild the four keypoints from the filtered pose + geometry and reproject
        them to pixels through the pinhole model.
 
@@ -38,7 +43,12 @@ import main as algo
 # Parameters
 # --------------------------------------------------------------------------- #
 METHOD_OPTIONS = ["kalman", "poly"]
+# How the rigid-body dimensions (body length, wing span, cross/alpha) are treated
+# over the track: a single robust value (rigid), the same temporal filter as the
+# pose, or the raw per-frame estimate (gaps forward-filled). All three are causal.
+GEOMETRY_MODES = ["constant", "filter", "per_frame"]
 CHANNEL_NAMES = ["x", "y", "z", "yaw", "pitch", "roll"]
+GEOM_CHANNELS = ["body_len", "wing_span", "cross"]
 _POS_CHANNELS = {"x", "y", "z"}
 _ANG_CHANNELS = {"yaw", "pitch", "roll"}
 
@@ -55,6 +65,10 @@ DEFAULT_FILTER_PARAMS = {
     # Polynomial sliding window:
     "window_size": 5,               # N frames in the sliding window
     "poly_degree": 2,               # polynomial degree (2 = const acceleration)
+    # Geometry (BodyLength/WingsSpan/Alpha): rigid aircraft -> constant by default.
+    "geometry_mode": "constant",    # see GEOMETRY_MODES
+    "process_noise_geom": 0.01,     # jerk PSD for geometry (filter mode, kalman)
+    "meas_noise_geom": 1.0,         # per-frame geometry std (filter mode, kalman)
     # Behaviour:
     "fill_rejected": True,          # predict a pose for rejected/missing frames
     "angle_unwrap": True,           # unwrap yaw/pitch/roll before filtering
@@ -62,7 +76,8 @@ DEFAULT_FILTER_PARAMS = {
 }
 
 _FLOAT_PARAMS = ("dt_seconds", "process_noise_pos", "process_noise_ang",
-                 "meas_noise_pos_m", "meas_noise_ang_deg", "init_cov")
+                 "meas_noise_pos_m", "meas_noise_ang_deg", "init_cov",
+                 "process_noise_geom", "meas_noise_geom")
 _INT_PARAMS = ("window_size", "poly_degree")
 _BOOL_PARAMS = ("fill_rejected", "angle_unwrap", "reproject_update_results")
 
@@ -98,6 +113,9 @@ def filter_params(override=None):
     if p["method"] not in METHOD_OPTIONS:
         raise ValueError(f"method must be one of {METHOD_OPTIONS}, "
                          f"got {p['method']!r}")
+    if p["geometry_mode"] not in GEOMETRY_MODES:
+        raise ValueError(f"geometry_mode must be one of {GEOMETRY_MODES}, "
+                         f"got {p['geometry_mode']!r}")
     channels = _parse_channels(p["channels"])
     p["channels"] = ",".join(channels)
 
@@ -116,7 +134,8 @@ def filter_params(override=None):
     if p["init_cov"] <= 0:
         raise ValueError("init_cov must be > 0")
     for k in ("process_noise_pos", "process_noise_ang",
-              "meas_noise_pos_m", "meas_noise_ang_deg"):
+              "meas_noise_pos_m", "meas_noise_ang_deg",
+              "process_noise_geom", "meas_noise_geom"):
         if p[k] < 0:
             raise ValueError(f"{k} must be >= 0")
     if p["poly_degree"] < 1:
@@ -131,24 +150,61 @@ def filter_params(override=None):
 # Per-channel estimators
 # --------------------------------------------------------------------------- #
 def _interp_fill(n, idx_meas, vals_meas):
-    """Linear interpolation over the measured frames (ends held = clamped)."""
-    if len(idx_meas) == 1:
-        return np.full(n, float(vals_meas[0]))
-    return np.interp(np.arange(n), idx_meas, vals_meas)
+    """Causal forward-fill: value at ``i`` = the most recent accepted value at an
+    index ``<= i``. Before the first accepted frame the first value is held
+    (unavoidable warm-up). No future frame influences an earlier one.
+    """
+    out = np.empty(n)
+    k, last = 0, float(vals_meas[0])
+    for i in range(n):
+        while k < len(idx_meas) and idx_meas[k] <= i:
+            last = float(vals_meas[k])
+            k += 1
+        out[i] = last
+    return out
 
 
 def _poly_fill(n, idx_meas, vals_meas, window, degree):
-    """Per-frame value from a degree-``degree`` fit of the nearest ``window``
-    measured frames (smooths accepted frames, inter/extrapolates the gaps).
+    """Causal trailing-window polynomial: at frame ``i`` fit the most recent
+    ``window`` accepted frames with index ``<= i`` (degree ``min(degree, k-1)``)
+    and evaluate/extrapolate at ``i``. Before the first accepted frame the first
+    value is held. Only past/current data is used.
     """
     out = np.empty(n)
-    order = np.argsort(np.abs(idx_meas[None, :] - np.arange(n)[:, None]), axis=1)
+    k = 0                                   # accepted frames with index <= i
     for i in range(n):
-        take = idx_meas[order[i][:window]]
-        deg = min(degree, len(take) - 1)
-        coeffs = np.polyfit(take, vals_meas[order[i][:window]], deg)
-        out[i] = np.polyval(coeffs, i)
+        while k < len(idx_meas) and idx_meas[k] <= i:
+            k += 1
+        if k == 0:                          # no data yet -> warm-up hold
+            out[i] = float(vals_meas[0])
+            continue
+        lo = max(0, k - window)
+        xs, ys = idx_meas[lo:k], vals_meas[lo:k]
+        deg = min(degree, len(xs) - 1)
+        out[i] = float(np.polyval(np.polyfit(xs, ys, deg), i))
     return out
+
+
+def _expanding_median(n, idx_meas, vals_meas):
+    """Causal rigid-body estimate: value at ``i`` = median of the accepted values
+    at indices ``<= i`` (the first value before any data). Robust to outlier
+    per-frame estimates and converges to the global median."""
+    out = np.empty(n)
+    k = 0
+    for i in range(n):
+        while k < len(idx_meas) and idx_meas[k] <= i:
+            k += 1
+        out[i] = float(np.median(vals_meas[:k])) if k else float(vals_meas[0])
+    return out
+
+
+def _apply_method(n, idx_meas, vals_meas, p, q, r):
+    """Causal estimator chosen by ``p['method']``: forward Kalman (process noise
+    ``q``, measurement variance ``r``) or trailing-window polynomial."""
+    if p["method"] == "kalman":
+        return _kalman_smooth(n, idx_meas, vals_meas, p["dt_seconds"], q, r,
+                              p["init_cov"])
+    return _poly_fill(n, idx_meas, vals_meas, p["window_size"], p["poly_degree"])
 
 
 def _ca_matrices(dt, q):
@@ -163,12 +219,12 @@ def _ca_matrices(dt, q):
 
 
 def _kalman_smooth(n, idx_meas, vals_meas, dt, q, r, p0):
-    """RTS-smoothed position estimate of a constant-acceleration track.
+    """Causal forward Kalman estimate of a constant-acceleration track.
 
-    Runs a forward Kalman filter (predict every frame, update only where a
-    measurement exists -- gap frames are predict-only) followed by a
-    Rauch-Tung-Striebel backward smoother; returns the smoothed position per
-    frame.
+    A forward Kalman filter: predict every frame, update only where a measurement
+    exists (gap frames are predict-only -- the prediction fills them from the
+    past). Returns the filtered posterior position per frame. Forward-only, so no
+    frame uses data from a later frame (no RTS backward smoothing).
     """
     F, Q = _ca_matrices(dt, q)
     H = np.array([[1.0, 0.0, 0.0]])
@@ -177,35 +233,19 @@ def _kalman_smooth(n, idx_meas, vals_meas, dt, q, r, p0):
 
     x = np.array([vals_meas[0], 0.0, 0.0])
     P = p0 * np.eye(3)
-
-    xf = np.zeros((n, 3))        # filtered (posterior) state
-    Pf = np.zeros((n, 3, 3))
-    xp = np.zeros((n, 3))        # predicted (prior) state
-    Pp = np.zeros((n, 3, 3))
-
+    out = np.empty(n)
     for i in range(n):
-        if i == 0:
-            xp[i], Pp[i] = x, P
-        else:
-            xp[i] = F @ xf[i - 1]
-            Pp[i] = F @ Pf[i - 1] @ F.T + Q
-        x, P = xp[i].copy(), Pp[i].copy()
-        if i in meas:
+        if i > 0:                       # predict from the previous posterior
+            x = F @ x
+            P = F @ P @ F.T + Q
+        if i in meas:                   # update with the current measurement
             y = meas[i] - (H @ x)[0]
             S = H @ P @ H.T + R
             K = (P @ H.T) @ np.linalg.inv(S)
             x = x + (K @ np.array([y]))
             P = (np.eye(3) - K @ H) @ P
-        xf[i], Pf[i] = x, P
-
-    # Rauch-Tung-Striebel backward pass.
-    xs = xf.copy()
-    Ps = Pf.copy()
-    for i in range(n - 2, -1, -1):
-        C = Pf[i] @ F.T @ np.linalg.inv(Pp[i + 1])
-        xs[i] = xf[i] + C @ (xs[i + 1] - xp[i + 1])
-        Ps[i] = Pf[i] + C @ (Ps[i + 1] - Pp[i + 1]) @ C.T
-    return xs[:, 0]
+        out[i] = x[0]
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -302,24 +342,30 @@ def filter_scenario(docs, params=None):
         for c in _ANG_CHANNELS:
             chan[c][idx_meas] = np.unwrap(chan[c][idx_meas])
 
-    # geometry is carried (interpolated), never run through the motion model
-    geom_full = {g: _interp_fill(n, idx_meas, geom[g][idx_meas]) for g in geom}
+    # --- geometry (BodyLength/WingsSpan/Alpha): rigid body -> constant default #
+    gmode = p["geometry_mode"]
+    geom_full = {}
+    for g in GEOM_CHANNELS:
+        gvals = geom[g][idx_meas]
+        if gmode == "constant":
+            geom_full[g] = _expanding_median(n, idx_meas, gvals)
+        elif gmode == "filter":
+            geom_full[g] = _apply_method(n, idx_meas, gvals, p,
+                                         p["process_noise_geom"],
+                                         p["meas_noise_geom"] ** 2)
+        else:                                   # per_frame: causal forward-fill
+            geom_full[g] = _interp_fill(n, idx_meas, gvals)
 
-    # --- 3. filter / fill each channel ------------------------------------- #
+    # --- 3. filter / fill each pose channel -------------------------------- #
     out = {}
     for c in CHANNEL_NAMES:
         vals = chan[c][idx_meas]
         if c in channels:
-            if p["method"] == "kalman":
-                q = p["process_noise_pos"] if c in _POS_CHANNELS \
-                    else p["process_noise_ang"]
-                r = (p["meas_noise_pos_m"] ** 2 if c in _POS_CHANNELS
-                     else np.deg2rad(p["meas_noise_ang_deg"]) ** 2)
-                out[c] = _kalman_smooth(n, idx_meas, vals, p["dt_seconds"],
-                                        q, r, p["init_cov"])
-            else:
-                out[c] = _poly_fill(n, idx_meas, vals,
-                                    p["window_size"], p["poly_degree"])
+            q = p["process_noise_pos"] if c in _POS_CHANNELS \
+                else p["process_noise_ang"]
+            r = (p["meas_noise_pos_m"] ** 2 if c in _POS_CHANNELS
+                 else np.deg2rad(p["meas_noise_ang_deg"]) ** 2)
+            out[c] = _apply_method(n, idx_meas, vals, p, q, r)
         else:
             out[c] = _interp_fill(n, idx_meas, vals)
 

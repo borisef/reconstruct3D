@@ -348,6 +348,40 @@ def joint_solution(u1, v1, u2, v2, u3, v3, u4, v4, V, D,
 # --------------------------------------------------------------------------- #
 # 6 DOF of aircraft
 # --------------------------------------------------------------------------- #
+
+# World "up" in the solver's (Y-down) camera frame. The reconstructed aircraft
+# should never come out inverted; see enforce_upright().
+CAMERA_UP = np.array([0.0, -1.0, 0.0])
+
+
+def enforce_upright(P1, P2, P3, P4, up=CAMERA_UP):
+    """Resolve the planar up/down (wing-tilt) ambiguity -- the "flip" fix.
+
+    The four keypoints are coplanar, so from a single view the wings can tilt
+    toward OR away from the camera with nearly the same projection; at near
+    nose/tail-on geometry noise picks the wrong branch and the aircraft comes out
+    upside-down (fin pointing down) even though the 2D reprojection looks right.
+    The velocity already fixes the body axis, so the only free DOF is this tilt.
+
+    Detection: the up-vector ``z = (left->right wing) x (tail->nose)`` must point
+    toward ``up`` (``z . up > 0``); otherwise the solution is flipped.
+
+    Fix: reflect the two wing points' DEPTH about the plane through the body
+    centre perpendicular to the viewing ray. This is an isometry -- it keeps the
+    body (P1, P2), the range, the wingspan and (to sub-pixel) the projection --
+    and flips the up-vector so the fin points up.
+    """
+    P1 = np.asarray(P1, float); P2 = np.asarray(P2, float)
+    P3 = np.asarray(P3, float); P4 = np.asarray(P4, float)
+    z = np.cross(P4 - P3, P2 - P1)
+    if np.linalg.norm(z) < 1e-9 or float(np.dot(z, up)) > 0.0:
+        return P1, P2, P3, P4           # degenerate or already upright
+    c = 0.5 * (P1 + P2)                 # body centre
+    d = c / np.linalg.norm(c)           # viewing ray to the body centre
+    refl = lambda P: c + (P - c) - 2.0 * float(np.dot(P - c, d)) * d
+    return P1, P2, refl(P3), refl(P4)
+
+
 def _normalize(vec):
     return np.asarray(vec, dtype=float) / np.linalg.norm(vec)
 
