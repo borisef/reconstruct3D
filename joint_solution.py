@@ -70,48 +70,53 @@ def observe(ac, px, vdeg):
 
 rot_err = lambda Ra, Rb: np.degrees(np.linalg.norm(Rot.from_matrix(Ra.T@Rb).as_rotvec()))
 
-# ===== 0: exactness and scale gauge =====
-ac = make(0.35); uv, V = observe(ac, 0, 0)
-j = joint(uv, V, ac['D'], 0.5/f, np.deg2rad(1))
-print("=== noise-free, alpha=0.35 ===")
-print(f"  joint: L1={j['L1']:.6f} L2={j['L2']:.6f} alpha={j['alpha']:.6f} rot err={rot_err(j['R'],ac['R']):.2e} deg, |t err|={np.linalg.norm(j['t']-ac['t']):.2e} m")
-uv, V = observe(ac, 0.5, 1.0)
-ja = joint(uv, V, ac['D'], 0.5/f, np.deg2rad(1)); jb = joint(uv, V, 1.03*ac['D'], 0.5/f, np.deg2rad(1))
-print("=== range gauge: same noisy data solved with D and with 1.03*D ===")
-print(f"  L1 ratio={jb['L1']/ja['L1']:.6f}  L2 ratio={jb['L2']/ja['L2']:.6f}  |t| ratio={np.linalg.norm(jb['t'])/np.linalg.norm(ja['t']):.6f}")
-print(f"  alpha diff={jb['alpha']-ja['alpha']:.1e}  rotation diff={rot_err(ja['R'],jb['R']):.1e} deg  chi2 diff={jb['chi2']-ja['chi2']:.1e}\n")
+def main():
+    # ===== 0: exactness and scale gauge =====
+    ac = make(0.35); uv, V = observe(ac, 0, 0)
+    j = joint(uv, V, ac['D'], 0.5/f, np.deg2rad(1))
+    print("=== noise-free, alpha=0.35 ===")
+    print(f"  joint: L1={j['L1']:.6f} L2={j['L2']:.6f} alpha={j['alpha']:.6f} rot err={rot_err(j['R'],ac['R']):.2e} deg, |t err|={np.linalg.norm(j['t']-ac['t']):.2e} m")
+    uv, V = observe(ac, 0.5, 1.0)
+    ja = joint(uv, V, ac['D'], 0.5/f, np.deg2rad(1)); jb = joint(uv, V, 1.03*ac['D'], 0.5/f, np.deg2rad(1))
+    print("=== range gauge: same noisy data solved with D and with 1.03*D ===")
+    print(f"  L1 ratio={jb['L1']/ja['L1']:.6f}  L2 ratio={jb['L2']/ja['L2']:.6f}  |t| ratio={np.linalg.norm(jb['t'])/np.linalg.norm(ja['t']):.6f}")
+    print(f"  alpha diff={jb['alpha']-ja['alpha']:.1e}  rotation diff={rot_err(ja['R'],jb['R']):.1e} deg  chi2 diff={jb['chi2']-ja['chi2']:.1e}\n")
 
-# ===== 1: Monte Carlo, sequential vs joint =====
-def mc(alpha, px, vdeg, n=1500, los=(20,70)):
-    out = {k: [] for k in ['sL1','sL2','sR','sT','sW','jL1','jL2','jR','jT','jW','ja','chi2','za']}
-    for _ in range(n):
-        ac = make(alpha, los=los); uv, V = observe(ac, px, vdeg)
-        s = sequential(uv, V, ac['D']); j = joint(uv, V, ac['D'], px/f, np.deg2rad(vdeg))
-        for p, r in (('s', s), ('j', j)):
-            out[p+'L1'].append(r['L1']-ac['L1']); out[p+'L2'].append(r['L2']-ac['L2'])
-            out[p+'R'].append(rot_err(r['R'], ac['R'])); out[p+'T'].append(np.linalg.norm(r['t']-ac['t']))
-            out[p+'W'].append(np.linalg.norm(r['P'][2:]-ac['P'][2:], axis=1).max())
-        out['ja'].append(j['alpha']-alpha); out['chi2'].append(j['chi2']); out['za'].append((j['alpha']-alpha)/np.sqrt(j['cov'][7,7]))
-    return {k: np.array(v) for k, v in out.items()}
+    # ===== 1: Monte Carlo, sequential vs joint =====
+    def mc(alpha, px, vdeg, n=1500, los=(20,70)):
+        out = {k: [] for k in ['sL1','sL2','sR','sT','sW','jL1','jL2','jR','jT','jW','ja','chi2','za']}
+        for _ in range(n):
+            ac = make(alpha, los=los); uv, V = observe(ac, px, vdeg)
+            s = sequential(uv, V, ac['D']); j = joint(uv, V, ac['D'], px/f, np.deg2rad(vdeg))
+            for p, r in (('s', s), ('j', j)):
+                out[p+'L1'].append(r['L1']-ac['L1']); out[p+'L2'].append(r['L2']-ac['L2'])
+                out[p+'R'].append(rot_err(r['R'], ac['R'])); out[p+'T'].append(np.linalg.norm(r['t']-ac['t']))
+                out[p+'W'].append(np.linalg.norm(r['P'][2:]-ac['P'][2:], axis=1).max())
+            out['ja'].append(j['alpha']-alpha); out['chi2'].append(j['chi2']); out['za'].append((j['alpha']-alpha)/np.sqrt(j['cov'][7,7]))
+        return {k: np.array(v) for k, v in out.items()}
 
-rms = lambda v: np.sqrt(np.mean(v**2))
-print("=== Monte Carlo: 0.5 px keypoint noise + 1 deg velocity-direction noise, view angle 20-70 deg, 1500 trials ===")
-print("  alpha | method     | L1 rms [m] | L2 rms [m] | rot err med [deg] | centre err med [m] | wingtip err med [m] | alpha rms")
-for alpha in [0.5, 0.4, 0.3]:
-    o = mc(alpha, 0.5, 1.0)
-    print(f"  {alpha:4.2f}  | sequential | {rms(o['sL1']):9.3f}  | {rms(o['sL2']):9.3f}  | {np.median(o['sR']):12.3f}      | {np.median(o['sT']):12.3f}       | {np.median(o['sW']):12.3f}        |    -")
-    print(f"        | joint      | {rms(o['jL1']):9.3f}  | {rms(o['jL2']):9.3f}  | {np.median(o['jR']):12.3f}      | {np.median(o['jT']):12.3f}       | {np.median(o['jW']):12.3f}        | {rms(o['ja']):.4f}")
-    if alpha == 0.4: keep = o
-print(f"\n  consistency (alpha=0.4): mean chi2 = {keep['chi2'].mean():.2f} (expected 2 = 10 residual dof - 8 unknowns); "
-      f"alpha error / predicted sigma: std = {keep['za'].std():.2f} (expected 1)\n")
+    rms = lambda v: np.sqrt(np.mean(v**2))
+    print("=== Monte Carlo: 0.5 px keypoint noise + 1 deg velocity-direction noise, view angle 20-70 deg, 1500 trials ===")
+    print("  alpha | method     | L1 rms [m] | L2 rms [m] | rot err med [deg] | centre err med [m] | wingtip err med [m] | alpha rms")
+    for alpha in [0.5, 0.4, 0.3]:
+        o = mc(alpha, 0.5, 1.0)
+        print(f"  {alpha:4.2f}  | sequential | {rms(o['sL1']):9.3f}  | {rms(o['sL2']):9.3f}  | {np.median(o['sR']):12.3f}      | {np.median(o['sT']):12.3f}       | {np.median(o['sW']):12.3f}        |    -")
+        print(f"        | joint      | {rms(o['jL1']):9.3f}  | {rms(o['jL2']):9.3f}  | {np.median(o['jR']):12.3f}      | {np.median(o['jT']):12.3f}       | {np.median(o['jW']):12.3f}        | {rms(o['ja']):.4f}")
+        if alpha == 0.4: keep = o
+    print(f"\n  consistency (alpha=0.4): mean chi2 = {keep['chi2'].mean():.2f} (expected 2 = 10 residual dof - 8 unknowns); "
+          f"alpha error / predicted sigma: std = {keep['za'].std():.2f} (expected 1)\n")
 
-print("=== which noise source drives which error (alpha=0.4, joint) ===")
-for px, vd in [(0.5, 0.25), (0.5, 1.0), (0.5, 3.0), (2.0, 1.0)]:
-    o = mc(0.4, px, vd, n=800)
-    print(f"  {px:.1f} px, V {vd:4.2f} deg -> L1 rms {rms(o['jL1']):.3f} (seq {rms(o['sL1']):.3f}), L2 rms {rms(o['jL2']):.3f} (seq {rms(o['sL2']):.3f}), "
-          f"rot med {np.median(o['jR']):.2f} deg (seq {np.median(o['sR']):.2f}), alpha rms {rms(o['ja']):.4f}")
+    print("=== which noise source drives which error (alpha=0.4, joint) ===")
+    for px, vd in [(0.5, 0.25), (0.5, 1.0), (0.5, 3.0), (2.0, 1.0)]:
+        o = mc(0.4, px, vd, n=800)
+        print(f"  {px:.1f} px, V {vd:4.2f} deg -> L1 rms {rms(o['jL1']):.3f} (seq {rms(o['sL1']):.3f}), L2 rms {rms(o['jL2']):.3f} (seq {rms(o['sL2']):.3f}), "
+              f"rot med {np.median(o['jR']):.2f} deg (seq {np.median(o['sR']):.2f}), alpha rms {rms(o['ja']):.4f}")
 
-print("\n=== degenerate views (alpha=0.4, 0.5 px, 1 deg), joint ===")
-for los in [(2,5), (85,88), (89,89.8)]:
-    o = mc(0.4, 0.5, 1.0, n=600, los=los)
-    print(f"  view angle {los[0]}-{los[1]} deg: L1 rms {rms(o['jL1']):.2f} m, L2 median abs err {np.median(np.abs(o['jL2'])):.2f} m, alpha rms {rms(o['ja']):.4f}")
+    print("\n=== degenerate views (alpha=0.4, 0.5 px, 1 deg), joint ===")
+    for los in [(2,5), (85,88), (89,89.8)]:
+        o = mc(0.4, 0.5, 1.0, n=600, los=los)
+        print(f"  view angle {los[0]}-{los[1]} deg: L1 rms {rms(o['jL1']):.2f} m, L2 median abs err {np.median(np.abs(o['jL2'])):.2f} m, alpha rms {rms(o['ja']):.4f}")
+
+
+if __name__ == "__main__":
+    main()

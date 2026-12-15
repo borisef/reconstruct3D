@@ -43,7 +43,8 @@ Usage:
     python main_compare_filters.py [--trials N] [--frames M] [--seed S]
                                    [--noise-px PX] [--noise-vdeg DEG]
                                    [--noise-range M] [--dropout FRAC]
-                                   [--algo NAME] [--scenario DIR] [--outdir DIR]
+                                   [--algo NAME] [--scenario DIR] [--fix-flip]
+                                   [--outdir DIR]
 
 See also: trajectory_filter.py (the filter), main_compare_algorithms.py (the
 sibling solver-accuracy report), main_GUI.py (interactive: Set Filter Params /
@@ -64,6 +65,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import aircraft_io as aio        # noqa: E402
 import main as algo              # noqa: E402
 import trajectory_filter as tf   # noqa: E402
+import flip_fix as ff            # noqa: E402
+import rigid_refit as rr         # noqa: E402
 
 
 # --------------------------------------------------------------------------- #
@@ -212,8 +215,13 @@ def _add_noise(doc, sig_px, sig_vdeg, sig_range, rng):
     doc["Range_meters"]["Noisy_GT"] = aio.scalar(Dn)
 
 
-def build_doc(cam, pts3d, V, D, sig_px, sig_vdeg, sig_range, rng):
-    """A solver document (GT + Noisy_GT) for one frame."""
+def build_doc(cam, pts3d, V, D, sig_px, sig_vdeg, sig_range, rng,
+              range_reference=None):
+    """A solver document (GT + Noisy_GT) for one frame.
+
+    ``range_reference`` ("body_center" / "wing_center") records which point the
+    range ``D`` is measured to; None leaves the solver default (body centre).
+    """
     fx, fy, cx, cy = aio.camera_intrinsics(cam)
     px = [aio.project_pixel(P, fx, fy, cx, cy) for P in pts3d]
     doc = {
@@ -227,24 +235,39 @@ def build_doc(cam, pts3d, V, D, sig_px, sig_vdeg, sig_range, rng):
         "Velocity_vector_3D": aio.variant_block(GT=aio.vel(V)),
         "Range_meters": aio.variant_block(GT=aio.scalar(D)),
     }
+    if range_reference is not None:
+        doc["Range_reference"] = range_reference
     _add_noise(doc, sig_px, sig_vdeg, sig_range, rng)
     return doc
 
 
 def build_scenario_docs(cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng,
-                        algo_name, weights=None):
+                        algo_name, weights=None, range_reference=None,
+                        times=None, fix_flip=False, rigid_refit=False,
+                        refit_history=0):
     """Solve a whole synthetic scenario; mark dropped/rejected frames as gaps.
 
     Each frame is solved with ``algo_name`` (and ``weights`` when given, e.g. the
     "joint constrained" solver with confidence weights). A frame becomes a gap --
     no Computed solution -- when it is randomly dropped (``dropout``), the solve
-    fails, or the "joint constrained" verdict rejects it. Returns (docs, dropped).
+    fails, or the "joint constrained" verdict rejects it. ``times`` (optional,
+    seconds per frame) is stored as each doc's ``Time_stamp`` for the filter.
+    ``fix_flip`` then runs the per-frame FixFlip step (``flip_fix``) over the
+    solved frames, as the GUI's Fix Flip button does before Filter All, and
+    ``rigid_refit`` the Rigid Refit step (``rigid_refit``: every solved
+    frame's pose re-fitted with a fixed size, the causal median over the last
+    ``refit_history`` frames, 0 = all so far), as the GUI's Rigid Refit
+    button does after Fix Flip.
+    Returns (docs, dropped).
     """
     docs, dropped = [], set()
     params = {"input_noisy": True, "head_tail_solution": algo_name}
     for i, (pts, V, D) in enumerate(frames):
         d = build_doc(copy.deepcopy(cam), pts, V, D,
-                      sig_px, sig_vdeg, sig_range, rng)
+                      sig_px, sig_vdeg, sig_range, rng,
+                      range_reference=range_reference)
+        if times is not None and times[i] is not None:
+            d["Time_stamp"] = float(times[i])
         drop = rng.random() < dropout
         if not drop:
             try:
@@ -261,6 +284,10 @@ def build_scenario_docs(cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng,
                                   "reasons": ["DROPPED"]}
             dropped.add(i)
         docs.append(d)
+    if fix_flip:
+        ff.fix_flips(docs)
+    if rigid_refit:
+        rr.refit_scenario(docs, params={"history_frames": refit_history})
     return docs, dropped
 
 
@@ -330,7 +357,8 @@ def frame_error_series(docs, est_source):
 # Monte-Carlo run
 # --------------------------------------------------------------------------- #
 def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
-        algo_name, seed, scenario_dir=None, max_frames=0, weights=None):
+        algo_name, seed, scenario_dir=None, max_frames=0, weights=None,
+        fix_flip=False, rigid_refit=False, refit_history=0):
     """Accumulate before/after errors per configuration over ``trials`` runs.
 
     ``acc[name]`` collects per-trial means (acc/gap 2D & 3D, before & after) plus
@@ -347,10 +375,14 @@ def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
     frame_demo = None
 
     scn_frames = None
+    scn_ref = scn_times = None
     if scenario_dir is not None:
-        scn_frames = _load_scenario_frames(scenario_dir)
+        frames_all, cam_scn, scn_ref, scn_times = \
+            _load_scenario_frames(scenario_dir)
         if max_frames > 0:
-            scn_frames = (scn_frames[0][:max_frames], scn_frames[1])
+            frames_all = frames_all[:max_frames]
+            scn_times = scn_times[:max_frames] if scn_times else scn_times
+        scn_frames = (frames_all, cam_scn)
 
     for t in range(trials):
         if scn_frames is not None:
@@ -361,7 +393,11 @@ def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
             frames = frames[:max_frames]
         docs, dropped = build_scenario_docs(
             cam, frames, sig_px, sig_vdeg, sig_range, dropout, rng, algo_name,
-            weights=weights)
+            weights=weights,
+            range_reference=scn_ref if scn_frames is not None else None,
+            times=scn_times if scn_frames is not None else None,
+            fix_flip=fix_flip, rigid_refit=rigid_refit,
+            refit_history=refit_history)
         kept = np.array([i for i in range(len(docs)) if i not in dropped])
         gaps = np.array(sorted(dropped), dtype=int)
         if kept.size == 0:
@@ -409,7 +445,10 @@ def run(configs, trials, n_frames, sig_px, sig_vdeg, sig_range, dropout,
 
 
 def _load_scenario_frames(folder):
-    """(frames, cam) from a real scenario folder (reuses the viewer loader)."""
+    """(frames, cam, range_reference, times) from a real scenario folder
+    (reuses the viewer loader). ``range_reference`` is the point the metadata
+    range is measured to (TEST4: the wing midpoint), or None for the default;
+    ``times`` the per-frame time stamps [s] (None without a trajectory file)."""
     import sys
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "GUI"))
@@ -417,18 +456,23 @@ def _load_scenario_frames(folder):
     scn = load_scenario(folder)
     frames = []
     cam = None
+    ref = None
     for i in range(scn["n"]):
         d = scenario_doc(scn, i)
         cam = d["Camera_parameters"]
+        ref = ref or d.get("Range_reference")
         pts = [_xyz(d["Coordinates_3D"][k]["GT"]) for k in aio.KEYPOINTS_3D]
         v = d["Velocity_vector_3D"]["GT"]
         V = np.array([v["V_x"], v["V_y"], v["V_z"]]) if v else \
             (pts[1] - pts[0])
         D = d["Range_meters"]["GT"]
-        D = float(D) if D is not None else float(np.linalg.norm(
-            0.5 * (pts[0] + pts[1])))
+        if D is None:                   # range to the declared reference point
+            a, b = (2, 3) if d.get("Range_reference") == "wing_center" \
+                else (0, 1)
+            D = np.linalg.norm(0.5 * (pts[a] + pts[b]))
+        D = float(D)
         frames.append((pts, V, D))
-    return frames, cam
+    return frames, cam, ref, scn.get("times")
 
 
 # --------------------------------------------------------------------------- #
@@ -616,6 +660,18 @@ def main():
     p.add_argument("--max-frames", type=int, default=0,
                    help="cap frames per trajectory (0 = no cap; useful for large "
                         "scenarios such as TEST4's 7121 frames)")
+    p.add_argument("--fix-flip", action="store_true",
+                   help="run the per-frame FixFlip step (flip_fix.py) on the "
+                        "solved frames before filtering, like the GUI's Fix "
+                        "Flip button (the 'before' numbers include it)")
+    p.add_argument("--rigid-refit", action="store_true",
+                   help="run the multi-frame Rigid Refit step (rigid_refit.py: "
+                        "poses re-fitted with a fixed causal size) after "
+                        "--fix-flip and before filtering, like the GUI's Rigid "
+                        "Refit button (the 'before' numbers include it)")
+    p.add_argument("--refit-history", type=int, default=0, metavar="N",
+                   help="Rigid Refit size window: median over the last N "
+                        "frames (0 = all frames so far; default 0)")
     p.add_argument("--outdir", default=os.path.join(here, "outputs"),
                    help="output directory")
     args = p.parse_args()
@@ -632,7 +688,9 @@ def main():
     acc, before_acc, demo = run(
         DEFAULT_CONFIGS, args.trials, args.frames, args.noise_px,
         args.noise_vdeg, args.noise_range, args.dropout, algo_name, args.seed,
-        scenario_dir=args.scenario, max_frames=args.max_frames, weights=weights)
+        scenario_dir=args.scenario, max_frames=args.max_frames, weights=weights,
+        fix_flip=args.fix_flip, rigid_refit=args.rigid_refit,
+        refit_history=args.refit_history)
     rows = summarise(DEFAULT_CONFIGS, acc, before_acc)
     print_report(rows, args.trials, args.noise_px, args.noise_vdeg, args.dropout)
     write_csv(rows, args.trials, args.noise_px, args.noise_vdeg, args.noise_range,

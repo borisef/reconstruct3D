@@ -31,9 +31,9 @@ and persisted in the document):
     input_noisy        : True -> solve from Noisy_GT (2D + velocity + range),
                          False -> solve from GT.
     head_tail_solution : "#1" | "#2" | "Average" | "Joint with wings".
-                         The body (head/tail) problem has a two-fold
-                         ambiguity; "#1"/"#2" pick which closed-form solution
-                         is reported and "Average" is the midpoint of both
+                         The body (head/tail) has two equivalent closed-form
+                         solutions (paper Part I): "#1" direction first, "#2"
+                         range first; "Average" is the midpoint of both
                          (wings always from the separate wings solver).
                          "Joint with wings" instead fits all four keypoints in
                          one least-squares problem (paper Part II): body and
@@ -78,6 +78,11 @@ HEAD_TAIL_OPTIONS = ["#1", "#2", "Average", "Joint with wings",
 # the noisy velocity's image-plane azimuth with the clean 2D tail->nose
 # direction (keeping its depth tilt); see ru.correct_velocity_with_2d.
 VELOCITY_OPTIONS = ["vel_vec", "corrected_by_2D_vel_vec"]
+# Which point the measured range refers to. "auto" reads the document's own
+# "Range_reference" field (set by data loaders, e.g. the TEST4 scenario whose
+# metadata range is to the wing midpoint) and falls back to the paper's
+# "body_center". See ru.RANGE_REFERENCES.
+RANGE_REFERENCE_OPTIONS = ["auto"] + list(ru.RANGE_REFERENCES)
 # Robust scipy loss applied to the reprojection residuals of "joint
 # constrained" (see docs/joint_solver.py / paper Part III).
 LOSS_OPTIONS = ["linear", "soft_l1", "huber"]
@@ -93,16 +98,17 @@ DEFAULT_ALGO_PARAMS = {
     "input_noisy": True,              # solve from Noisy_GT (else GT)
     "head_tail_solution": "#1",       # see HEAD_TAIL_OPTIONS
     "velocity_source": "vel_vec",     # see VELOCITY_OPTIONS
-    "fix_flip": True,                 # fix inverted (upside-down) solutions
-                                      # (planar up/down ambiguity); ru.enforce_upright
-    # --- joint solvers: measurement noise model --------------------------
+    "range_reference": "auto",        # see RANGE_REFERENCE_OPTIONS
+    # (the up/down flip fix is a separate multi-frame step: flip_fix.py)
+    # --- measurement noise model: joint solvers, the 2D velocity ---------
+    # --- correction (fusion weights) and the FixFlip branch costs ---------
     "sigma_px": JOINT_SIGMA_PX,       # keypoint noise [px]
     "sigma_V_deg": JOINT_SIGMA_V_DEG, # velocity-direction noise [deg]
     # --- "joint constrained" only: bounds (physical limits) --------------
     # ratio_max is a PHYSICAL sanity bound, not a likely value: k=6 spans wide
     # deltas (L1/L2 ~ 1/6) to long bodies (~6), so it only fires on genuinely
     # impossible shapes. k=3 was too tight -- it clamped real wide-wing targets
-    # (e.g. TEST4, L1/L2 ~ 0.33) and rejected good frames. See the paper's
+    # (e.g. TEST4, L1/L2 = 10/20 = 0.5) and rejected good frames. See the paper's
     # "set every bound at the physical limit, never at the expected value".
     "ratio_max": 6.0,                 # k in (1/k)L2 <= L1 <= k L2; blank=off
     "alpha_min": 0.0,                 # wing attachment point box [0, 1]
@@ -177,8 +183,10 @@ def algo_params(doc=None, override=None):
                          f"{VELOCITY_OPTIONS}, got {p['velocity_source']!r}")
     if p["loss"] not in LOSS_OPTIONS:
         raise ValueError(f"loss must be one of {LOSS_OPTIONS}, got {p['loss']!r}")
+    if p["range_reference"] not in RANGE_REFERENCE_OPTIONS:
+        raise ValueError(f"range_reference must be one of "
+                         f"{RANGE_REFERENCE_OPTIONS}, got {p['range_reference']!r}")
     p["input_noisy"] = bool(p["input_noisy"])
-    p["fix_flip"] = bool(p["fix_flip"])
     try:
         for k in _REQUIRED_FLOAT_PARAMS:
             p[k] = float(p[k])
@@ -247,7 +255,10 @@ def compute_weights(doc, wparams, source="Noisy_GT"):
     """Per-keypoint confidence scores for "joint constrained", or None.
 
     Weights derive from the random keypoint offset -- the pixel error of each
-    ``source`` keypoint vs its GT. Pipeline (paper Part III, Set Weights form):
+    ``source`` keypoint vs its GT. This is a SIMULATION ORACLE: it needs GT, so
+    it models a detector whose confidence tracks its true error and cannot run
+    on real data (use the detector's own scores there). Pipeline (paper Part
+    III, Set Weights form):
 
       1. error per keypoint, e_i = |source_i - GT_i| in pixels;
       2. min-max normalise the four errors to t in [0, 1] (smallest -> 0);
@@ -301,26 +312,46 @@ def _normalized_2d(doc, name, source, fx, fy, cx, cy):
     return aio.pixel_to_normalized([px["u"], px["v"]], fx, fy, cx, cy)
 
 
-def corrected_velocity(doc, source):
+def corrected_velocity(doc, source, params=None):
     """The 2D-corrected velocity for ``source`` (ndarray shape (3,)), or None.
 
-    Replaces the source velocity's image-plane azimuth with the clean 2D
-    tail->nose direction, keeping the depth tilt (see
-    ``ru.correct_velocity_with_2d``). Returns None when the source velocity or
-    the tail/nose 2D pixels are missing -- so callers (the GUI) can show it live
-    without a solve. This is the single definition ``solve_document`` also uses
-    for the Computed velocity slot.
+    Fuses the source velocity's azimuth about the line of sight with the 2D
+    tail->nose axis, weighted by the noise model ``sigma_px`` / ``sigma_V_deg``
+    of the effective algorithm parameters (``algo_params(doc, params)``), and
+    keeps its depth tilt (see ``ru.correct_velocity_with_2d``). Returns None
+    when the source velocity or the tail/nose 2D pixels are missing -- so
+    callers (the GUI) can show it live without a solve. This is the single
+    definition ``solve_document`` also uses for the Computed velocity slot.
     """
     Vd = doc["Velocity_vector_3D"].get(source)
     p1 = doc["Coordinates_2D"]["p1_tail"].get(source)
     p2 = doc["Coordinates_2D"]["p2_nose"].get(source)
     if Vd is None or p1 is None or p2 is None:
         return None
+    p = algo_params(doc, params)
     fx, fy, cx, cy = aio.camera_intrinsics(doc["Camera_parameters"])
-    (u1, v1) = aio.pixel_to_normalized([p1["u"], p1["v"]], fx, fy, cx, cy)
-    (u2, v2) = aio.pixel_to_normalized([p2["u"], p2["v"]], fx, fy, cx, cy)
+    uv1 = aio.pixel_to_normalized([p1["u"], p1["v"]], fx, fy, cx, cy)
+    uv2 = aio.pixel_to_normalized([p2["u"], p2["v"]], fx, fy, cx, cy)
     V = np.array([Vd["V_x"], Vd["V_y"], Vd["V_z"]])
-    return ru.correct_velocity_with_2d(V, u2 - u1, v2 - v1)
+    return ru.correct_velocity_with_2d(V, uv1, uv2,
+                                       sigma_uv=p["sigma_px"] / fx,
+                                       sigma_v=np.deg2rad(p["sigma_V_deg"]))
+
+
+def range_reference(doc, params):
+    """The effective range reference ("body_center" / "wing_center") for ``doc``.
+
+    ``params["range_reference"] == "auto"`` defers to the document's own
+    ``Range_reference`` field (written by data loaders that know what their
+    range measures) and falls back to the paper's ``"body_center"``.
+    """
+    ref = params.get("range_reference", "auto")
+    if ref == "auto":
+        ref = (doc or {}).get("Range_reference") or "body_center"
+    if ref not in ru.RANGE_REFERENCES:
+        raise ValueError(f"Range_reference must be one of {ru.RANGE_REFERENCES},"
+                         f" got {ref!r}")
+    return ref
 
 
 def solve_document(doc, params=None, weights=None):
@@ -346,11 +377,12 @@ def solve_document(doc, params=None, weights=None):
     Vd = doc["Velocity_vector_3D"][source]
     V = np.array([Vd["V_x"], Vd["V_y"], Vd["V_z"]])
     D = doc["Range_meters"][source]
+    ref = range_reference(doc, p)
 
-    # Velocity corrected by the clean 2D tail->nose azimuth (keeps the noisy
+    # Velocity with its azimuth fused with the 2D tail->nose axis (keeps the
     # velocity's depth tilt). Always stored in the Computed velocity slot so the
     # viewer can overlay it; the solvers consume it only when selected.
-    V_corr = corrected_velocity(doc, source)
+    V_corr = corrected_velocity(doc, source, params)
     doc["Velocity_vector_3D"]["Computed"] = aio.vel(V_corr)
     if p["velocity_source"] == "corrected_by_2D_vel_vec":
         V = V_corr
@@ -388,7 +420,8 @@ def solve_document(doc, params=None, weights=None):
             plausible_L=(p["plausible_L_min"], p["plausible_L_max"]),
             gate_px=p["gate_px"],
             gate_angle_deg=(p["gate_angle_min_deg"], p["gate_angle_max_deg"]),
-            gate_sigma_alpha=p["gate_sigma_alpha"])
+            gate_sigma_alpha=p["gate_sigma_alpha"],
+            range_reference=ref)
         P = np.asarray(res["P"], dtype=float)
         P1, P2, P3, P4 = P[0], P[1], P[2], P[3]
         doc["Rejection"] = rejection_block(res)
@@ -397,42 +430,63 @@ def solve_document(doc, params=None, weights=None):
         sig_uv = p["sigma_px"] / fx
         sig_v = np.deg2rad(p["sigma_V_deg"])
         P1, P2, P3, P4 = ru.joint_solution(
-            u1, v1, u2, v2, u3, v3, u4, v4, V, D, sig_uv=sig_uv, sig_v=sig_v)
+            u1, v1, u2, v2, u3, v3, u4, v4, V, D, sig_uv=sig_uv, sig_v=sig_v,
+            range_reference=ref)
     else:
-        # Body: the head/tail ambiguity gives two closed-form solutions;
-        # report the chosen one. (Wing midpoint == body midpoint == aircraft
-        # centre, so the single body range D serves the wings too.)
-        P1_s1, P2_s1 = ru.body_solution1(u1, v1, u2, v2, V, D)
-        P1_s2, P2_s2 = ru.body_solution2(u1, v1, u2, v2, V, D)
-        if choice == "#1":
-            P1, P2 = P1_s1, P2_s1
-        elif choice == "#2":
-            P1, P2 = P1_s2, P2_s2
-        else:  # "Average"
-            P1, P2 = 0.5 * (P1_s1 + P1_s2), 0.5 * (P2_s1 + P2_s2)
+        # Body: two equivalent closed-form methods (#1 direction-first, #2
+        # range-first) or their average. The body solvers take the range to the
+        # body midpoint, the wings solver the range to the wing midpoint; when
+        # the measured range is to the wings, the body range is derived from it.
+        def body_fn(Db):
+            if choice == "#1":
+                return ru.body_solution1(u1, v1, u2, v2, V, Db)
+            if choice == "#2":
+                return ru.body_solution2(u1, v1, u2, v2, V, Db)
+            P1_s1, P2_s1 = ru.body_solution1(u1, v1, u2, v2, V, Db)
+            P1_s2, P2_s2 = ru.body_solution2(u1, v1, u2, v2, V, Db)
+            return 0.5 * (P1_s1 + P1_s2), 0.5 * (P2_s1 + P2_s2)
+
         P3, P4 = ru.wings_solution(u3, v3, u4, v4, V, D)
+        D_body = (ru.body_range_from_wing_range(body_fn, P3, P4, D)
+                  if ref == "wing_center" else D)
+        P1, P2 = body_fn(D_body)
 
-    # Resolve the planar up/down (wing-tilt) ambiguity so the aircraft is never
-    # reconstructed upside-down; applies to every head/tail method.
-    if p["fix_flip"]:
-        P1, P2, P3, P4 = ru.enforce_upright(P1, P2, P3, P4)
+    # The planar up/down (wing-tilt) flip is NOT resolved here: it is the
+    # separate FixFlip step (flip_fix.fix_flips; per frame, from the frame's
+    # observed fin / velocity). A re-solve invalidates any earlier flip fix
+    # and rigid refit (rigid_refit.refit_scenario).
+    doc["Flip_fix"] = None
+    doc["Rigid_refit"] = None
+    doc["Algorithm_parameters"] = dict(p)
+    store_computed(doc, (P1, P2, P3, P4), source)
+    return doc
 
+
+def store_computed(doc, P, source=None):
+    """Write a solution ``P`` = (P1_tail, P2_nose, P3_left, P4_right) as the
+    document's Computed 3D keypoints, with the matching Computed 2D pixels
+    (the solution reprojected through the camera) and a fresh Results block.
+
+    ``source`` is the input variant the Results compare against (default: the
+    one the document's Algorithm_parameters select). Shared by solve_document
+    and the FixFlip step, which swaps a frame's solution after the solve.
+    """
+    if source is None:
+        source = "Noisy_GT" if algo_params(doc)["input_noisy"] else "GT"
+    fx, fy, cx, cy = aio.camera_intrinsics(doc["Camera_parameters"])
     c3d = doc["Coordinates_3D"]
-    c3d["P1_tail"]["Computed"] = aio.vec3(P1)
-    c3d["P2_nose"]["Computed"] = aio.vec3(P2)
-    c3d["P3_left_wing"]["Computed"] = aio.vec3(P3)
-    c3d["P4_right_wing"]["Computed"] = aio.vec3(P4)
+    for el3d, Pk in zip(aio.KEYPOINTS_3D, P):
+        c3d[el3d]["Computed"] = aio.vec3(Pk)
 
     # Computed 2D keypoints: the solution reprojected to pixels, so the
     # views (and saved documents) carry computed p1..p4 alongside GT/Noisy.
     c2d = doc["Coordinates_2D"]
     for el3d, el2d in zip(aio.KEYPOINTS_3D, aio.KEYPOINTS_2D):
-        P = _xyz(c3d[el3d]["Computed"])
+        Pk = _xyz(c3d[el3d]["Computed"])
         c2d[el2d]["Computed"] = \
-            aio.vec2(aio.project_pixel(P, fx, fy, cx, cy)) \
-            if P is not None and P[2] > 1e-9 else None
+            aio.vec2(aio.project_pixel(Pk, fx, fy, cx, cy)) \
+            if Pk is not None and Pk[2] > 1e-9 else None
 
-    doc["Algorithm_parameters"] = dict(p)
     doc["Results"] = results_block(doc, source)
     return doc
 
@@ -449,8 +503,8 @@ def aircraft_stats(doc, variant):
 
     Returns {"xyz": centre (m), "body_len", and -- when the wing points exist
     -- "wing_span", "cross" (position of the wings crossing along the body:
-    0 = tail, 1 = nose, clamped to [0, 1]) and "ypr" (yaw/pitch/roll, degrees,
-    from ru.compute_6dof)}.
+    0 = tail, 1 = nose, clamped to [0, 1]), "ypr" (yaw/pitch/roll, degrees,
+    from ru.compute_6dof) and "R" (the body rotation, columns wing/body/up)}.
     """
     c3d = doc["Coordinates_3D"]
     P1 = _xyz(c3d["P1_tail"].get(variant))
@@ -468,6 +522,7 @@ def aircraft_stats(doc, variant):
         out["cross"] = min(1.0, max(0.0, t))
         pose = ru.compute_6dof(P1, P2, P3, P4)
         out["ypr"] = np.degrees([pose["yaw"], pose["pitch"], pose["roll"]])
+        out["R"] = pose["R"]
     return out
 
 

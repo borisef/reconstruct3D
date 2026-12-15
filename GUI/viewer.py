@@ -47,7 +47,8 @@ Visualization:
   * (e) 3D results -- GT vs Computed 3D keypoints in REAL camera coordinates
     (metres), auto-framed so every aircraft point is in view. Computed
     segments reuse the body/wing colours at lower alpha; dotted connectors
-    link each GT point to its computed counterpart. A results table
+    link each GT point to its computed (blue) / filtered (cyan) counterpart.
+    A results table
     (rows XYZ(m) / YPR(deg) / BodyLength / WingsSpan / CrossPoint, columns
     GT / Calc) summarises the reconstruction; CrossPoint is where the wings
     segment crosses the body, 0 = tail .. 1 = nose.
@@ -55,6 +56,9 @@ Visualization:
 Encoding (shared by all views):
   * Point COLOUR identifies the element; point MARKER identifies the variant
     (GT = filled dot, Noisy_GT = open dot, Computed = diamond).
+  * Plot LINES (Scenario panels, results connectors) are coloured by variant,
+    the same in every plot: Noisy_GT orange, Computed blue, Filtered cyan
+    (dashed), GT dark grey (``SCN_*``).
   * Segments are arrows: tail->nose RED, left->right wing BLUE, velocity GREEN.
     With several variants visible, the arrow uses the highest-priority visible
     one (GT > Noisy_GT > Computed).
@@ -84,6 +88,8 @@ if _ROOT not in sys.path:
 import aircraft_io as aio  # noqa: E402
 import main as algo  # noqa: E402  (solver + shared results/stats helpers)
 import trajectory_filter as tf  # noqa: E402  (temporal trajectory filtering)
+import flip_fix as ff  # noqa: E402  (per-frame up/down flip fix)
+import rigid_refit as rr  # noqa: E402  (multi-frame fixed-size pose refit)
 from aircraft_frame import AircraftFrame  # noqa: E402
 
 
@@ -216,13 +222,14 @@ VIEW3D_HELP = ("mouse:  L-drag rotate   M-drag pan   R-drag/scroll zoom\n"
 RESULTS_PT_ALPHA = 0.75   # computed point markers
 RESULTS_SEG_ALPHA = 0.35  # computed body/wing segments (same colours as GT)
 
-# ----- "Scenario results" error time-series -------------------------------- #
-SCN_COMPUTED = "#1f77b4"  # Computed-vs-GT line (2D + 3D reconstruction error)
-SCN_NOISY = "#ff7f0e"     # Noisy_GT-vs-GT baseline line (2D only)
-SCN_3D = "#6a3d9a"        # Computed-vs-GT 3D error line
-SCN_BODYANG = "#2ca02c"   # body-axis (yaw+pitch) attitude error line
-SCN_ROLL = "#8c564b"      # roll attitude error line
-SCN_FILTERED = "#17becf"  # Filtered-vs-GT line (temporal trajectory filter)
+# ----- Variant line colours ------------------------------------------------- #
+# One colour per variant in EVERY plot (all Scenario panels, the 2D / 3D
+# results connectors): the quantity is told by the panel, the variant by the
+# colour. Filtered lines are also dashed.
+SCN_NOISY = "#ff7f0e"     # Noisy_GT (orange)
+SCN_COMPUTED = "#1f77b4"  # Computed (blue)
+SCN_FILTERED = "#17becf"  # Filtered, temporal trajectory filter (cyan)
+SCN_GT = "#333333"        # GT reference (dark grey)
 
 # ----- "Change GT" editing view -------------------------------------------- #
 # Same 3D scene; the camera starts at preset "4" and is driven by the mouse,
@@ -303,6 +310,8 @@ def _rotation_about(axis, angle):
 #   <PREFIX>_camera_view.json       {"camera_view":  [ {id, nose, tail, ...}, ]}
 #   <PREFIX>_coords_wrt_camera.json {"coords_wrt_camera": [ {id, nose, ...}, ]}
 #   <PREFIX>_metadata.json          {"metadata": [ {id, range, velocity_*}, ]}
+#   <PREFIX>_trajectory.json        {"trajectory": [ {id, time_stamp, ...}, ]}
+#                                   (optional; per-frame time in seconds)
 # Each frame is turned into a standard single-document (the schema the rest of
 # the viewer already works on); only the four rendered keypoints are used.
 SCENARIO_KP = {  # source keypoint name -> (3D key, 2D key)
@@ -315,11 +324,43 @@ SCENARIO_JUMP = 20       # frames stepped by the "<<" / ">>" buttons
 PLAY_MAX_STEPS = 500     # Play spans the scenario in at most this many ticks
 
 
+def _jsonable(obj):
+    """Recursively turn numpy scalars/arrays (and tuples) into JSON types."""
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, np.ndarray)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, np.bool_):
+        return bool(obj)
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, np.floating):
+        return float(obj)
+    return obj
+
+
+def _code_version():
+    """{"git_commit", "dirty"} of the project checkout (None if unavailable)."""
+    import subprocess
+    try:
+        def _git(*args):
+            return subprocess.run(["git", "-C", _ROOT, *args], check=True,
+                                  capture_output=True, text=True,
+                                  timeout=5).stdout.strip()
+        return {"git_commit": _git("rev-parse", "HEAD"),
+                "dirty": bool(_git("status", "--porcelain",
+                                   "--untracked-files=no"))}
+    except Exception:
+        return {"git_commit": None, "dirty": None}
+
+
 def load_scenario(folder):
     """Load a multi-frame scenario folder into aligned per-frame records.
 
-    Returns a dict ``{camera, views, coords, meta, folder, prefix, n}`` where
-    ``n`` is the common frame count (``meta`` is ``None`` if no metadata file).
+    Returns a dict ``{camera, views, coords, meta, times, folder, prefix, n}``
+    where ``n`` is the common frame count, ``meta`` is ``None`` if no metadata
+    file and ``times`` the per-frame ``time_stamp`` [s] from the trajectory
+    file (``None`` if absent; entries without a stamp are ``None``).
     """
     import glob
     view_files = sorted(glob.glob(os.path.join(folder, "*_camera_view.json")))
@@ -342,8 +383,14 @@ def load_scenario(folder):
     n = min(len(views), len(coords))
     if meta is not None:
         n = min(n, len(meta))
+    times = None
+    traj_path = _p("_trajectory.json")
+    if os.path.exists(traj_path):
+        stamp = {r.get("id"): r.get("time_stamp")
+                 for r in aio.load_json(traj_path).get("trajectory", [])}
+        times = [stamp.get(views[i].get("id", i)) for i in range(n)]
     return {"camera": camera, "views": views, "coords": coords, "meta": meta,
-            "folder": folder, "prefix": prefix, "n": n}
+            "times": times, "folder": folder, "prefix": prefix, "n": n}
 
 
 def scenario_doc(scn, i):
@@ -378,12 +425,49 @@ def scenario_doc(scn, i):
             aio.VARIANTS_3D, GT=aio.vec3(P))
         px = aio.project_pixel(np.asarray(P, dtype=float), fx, fy, cx, cy)
         doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(px))
+    # The fin tip (tail_top), when the dataset has it: an extra 2D observation
+    # the solvers do not use; FixFlip reads the fin's image direction from it.
+    if coords.get("tail_top") is not None:
+        P = np.asarray(_yflip(coords["tail_top"]), dtype=float)
+        doc["Tail_top_2D"] = aio.variant_block(
+            GT=aio.vec2(aio.project_pixel(P, fx, fy, cx, cy)))
     # Velocity + range come from the metadata (per the dataset's own fields).
     vel_gt = meta["velocity_wrt_camera"] if meta else None
     rng_gt = meta["range"] if meta else None
     doc["Velocity_vector_3D"] = aio.variant_block(GT=aio.vel(_yflip(vel_gt)))
     doc["Range_meters"] = aio.variant_block(GT=aio.scalar(rng_gt))
+    # The metadata range is |center|, and the dataset's "center" is the wing
+    # midpoint (not the body midpoint the paper's solvers assume); record which
+    # one so the solvers (range_reference="auto") anchor the range correctly.
+    ref = scenario_range_reference(coords)
+    if ref is not None:
+        doc["Range_reference"] = ref
+    # Frame time [s] for the trajectory filter (non-uniform frame rates).
+    times = scn.get("times")
+    if times is not None and times[i] is not None:
+        doc["Time_stamp"] = float(times[i])
     return doc
+
+
+def scenario_range_reference(coords):
+    """"wing_center" / "body_center" from a frame's dataset ``center``, or None.
+
+    Picks the keypoint midpoint (wings or body) that the dataset's ``center``
+    point coincides with; None when the frame has no usable center.
+    """
+    c = coords.get("center")
+    try:
+        c = np.asarray(c, dtype=float)
+        wing = 0.5 * (np.asarray(coords["left_wing"], float)
+                      + np.asarray(coords["right_wing"], float))
+        body = 0.5 * (np.asarray(coords["tail"], float)
+                      + np.asarray(coords["nose"], float))
+    except (TypeError, ValueError, KeyError):
+        return None
+    if c.shape != (3,):
+        return None
+    dw, db = np.linalg.norm(c - wing), np.linalg.norm(c - body)
+    return "wing_center" if dw <= db else "body_center"
 
 
 # --------------------------------------------------------------------------- #
@@ -1026,45 +1110,71 @@ class AircraftViewer:
             0.015, 0.283, self._status_text(), fontsize=7, va="top",
             family="monospace")
 
-        # Scenario (multi-frame) controls, lower-left corner.
+        # Scenario (multi-frame) controls, lower-left corner, two rows (a small
+        # gap separates each row's groups):
+        #   1: Load Scenario | << Prev Next >> Play
+        #   2: Solve Full | Solve by Frame, Fix Flip, Rigid Refit, Filter All
+        #      (the steps Solve Full runs, in its order) | Save All
         self.fig.text(0.015, 0.252, "Scenario (multi-frame)", fontsize=9,
                       fontweight="bold")
-        ax_lsc = self.fig.add_axes([0.015, 0.205, 0.095, 0.045])
-        self._btn_load_scn = Button(ax_lsc, "Load Scenario")
+        scn_w, scn_gap, grp_gap = 0.044, 0.004, 0.012
+
+        def _scn_row(y, groups):
+            """Button axes for ``groups`` (lists of widths), left to right."""
+            axes, x = [], 0.015
+            for g, widths in enumerate(groups):
+                x += (grp_gap - scn_gap) if g else 0.0
+                for w in widths:
+                    axes.append(self.fig.add_axes([x, y, w, 0.045]))
+                    x += w + scn_gap
+            return axes
+
+        (ax_load_scn, ax_jprev, ax_prev, ax_next, ax_jnext,
+         ax_play) = _scn_row(0.205, [[scn_w],
+                                     [0.040, 0.048, 0.048, 0.040, 0.060]])
+        (ax_solve_full, ax_solve_by_frame, ax_fix_flip, ax_rigid_refit,
+         ax_filter_all, ax_save_all) = _scn_row(
+             0.15, [[scn_w], [scn_w] * 4, [scn_w]])
+        self._btn_load_scn = Button(ax_load_scn, "Load\nScenario")
         self._btn_load_scn.on_clicked(self._on_load_scenario)
-        ax_solall = self.fig.add_axes([0.113, 0.205, 0.070, 0.045])
-        self._btn_solve_all = Button(ax_solall, "Solve All")
-        self._btn_solve_all.on_clicked(self._on_solve_all)
-        ax_sall = self.fig.add_axes([0.186, 0.205, 0.070, 0.045])
-        self._btn_save_all = Button(ax_sall, "Save All")
+        self._btn_solve_full = Button(ax_solve_full, "Solve\nFull")
+        self._btn_solve_full.on_clicked(self._on_solve_full)
+        self._btn_solve_by_frame = Button(ax_solve_by_frame, "Solve by\nFrame")
+        self._btn_solve_by_frame.on_clicked(self._on_solve_by_frame)
+        self._btn_save_all = Button(ax_save_all, "Save\nAll")
         self._btn_save_all.on_clicked(self._on_save_all)
-        ax_filall = self.fig.add_axes([0.259, 0.205, 0.070, 0.045])
-        self._btn_filter_all = Button(ax_filall, "Filter All")
+        self._btn_fix_flip = Button(ax_fix_flip, "Fix\nFlip")
+        self._btn_fix_flip.on_clicked(self._on_fix_flip)
+        self._btn_rigid_refit = Button(ax_rigid_refit, "Rigid\nRefit")
+        self._btn_rigid_refit.on_clicked(self._on_rigid_refit)
+        self._btn_filter_all = Button(ax_filter_all, "Filter\nAll")
         self._btn_filter_all.on_clicked(self._on_filter_all)
-        ax_jprev = self.fig.add_axes([0.015, 0.15, 0.040, 0.045])
         self._btn_jump_prev = Button(ax_jprev, "<<")
         self._btn_jump_prev.on_clicked(
             lambda _e: self._on_frame_step(-SCENARIO_JUMP))
-        ax_prev = self.fig.add_axes([0.058, 0.15, 0.048, 0.045])
         self._btn_prev = Button(ax_prev, "Prev")
         self._btn_prev.on_clicked(lambda _e: self._on_frame_step(-1))
-        ax_next = self.fig.add_axes([0.109, 0.15, 0.048, 0.045])
         self._btn_next = Button(ax_next, "Next")
         self._btn_next.on_clicked(lambda _e: self._on_frame_step(1))
-        ax_jnext = self.fig.add_axes([0.160, 0.15, 0.040, 0.045])
         self._btn_jump_next = Button(ax_jnext, ">>")
         self._btn_jump_next.on_clicked(
             lambda _e: self._on_frame_step(SCENARIO_JUMP))
-        ax_play = self.fig.add_axes([0.203, 0.15, 0.060, 0.045])
         self._btn_play = Button(ax_play, "Play")
         self._btn_play.on_clicked(lambda _e: self._on_play_toggle())
-        for btn in (self._btn_load_scn, self._btn_solve_all,
-                    self._btn_save_all, self._btn_filter_all,
+        for btn in (self._btn_load_scn, self._btn_solve_full,
+                    self._btn_solve_by_frame,
+                    self._btn_save_all, self._btn_fix_flip,
+                    self._btn_rigid_refit, self._btn_filter_all,
                     self._btn_jump_prev, self._btn_prev,
                     self._btn_next, self._btn_jump_next, self._btn_play):
             btn.label.set_fontsize(8)
-        self._btn_solve_all.label.set_fontweight("bold")   # emphasize Solve
-        self._set_save_all_enabled(False)   # until a full Solve All exists
+        for btn in (self._btn_load_scn, self._btn_solve_full,
+                    self._btn_solve_by_frame,
+                    self._btn_save_all, self._btn_fix_flip,
+                    self._btn_rigid_refit, self._btn_filter_all):
+            btn.label.set_linespacing(0.95)   # two-line labels fit the row
+        self._btn_solve_full.label.set_fontweight("bold")   # the one-click run
+        self._set_save_all_enabled(False)   # until every frame is solved
         self._frame_status = self.fig.text(
             0.015, 0.115, "frame –/–", fontsize=9, family="monospace")
 
@@ -1148,8 +1258,9 @@ class AircraftViewer:
             return
         # Build a persistent document per frame: GT from the JSONs plus a
         # Noisy_GT sampled from the current noise sigmas. Computed stays null
-        # until Solve (this frame) or Solve All (every frame). Keeping the docs
-        # means navigation/Play replays stored GT+Noisy+Computed per frame.
+        # until Solve (this frame) or Solve Full / Solve by Frame (every
+        # frame). Keeping the docs means navigation/Play replays stored
+        # GT+Noisy+Computed per frame.
         scn["label"] = os.path.join(scn["folder"], scn["prefix"].rstrip("_"))
         docs = []
         for i in range(scn["n"]):
@@ -1199,17 +1310,45 @@ class AircraftViewer:
         self._frame_idx = (self._frame_idx + delta) % self._scenario["n"]
         self._apply_scenario_frame()
 
-    def _on_solve_all(self, _event):
-        """Solve every scenario frame with the current algorithm parameters.
+    def _on_solve_full(self, _event):
+        """Solve Full button: the whole scenario pipeline in one click.
 
-        The per-frame Computed solutions are stored in each frame's document,
-        so navigation/Play replay them. Progress is shown in the status line and
-        the canvas is flushed in chunks so the long (~seconds) loop stays
-        responsive instead of freezing silently.
+        Runs Solve by Frame -> Fix Flip -> Rigid Refit -> Filter All with the
+        current parameters, exactly as pressing those four buttons in turn
+        would (each step's own progress shows in the status line). It stops at
+        the first step that fails or finds nothing to do, leaving that step's
+        message in the status line; otherwise the status line sums up all four.
         """
         if self._scenario is None:
-            self._show_info("Solve All", "Load a scenario first.")
-            return
+            self._show_info("Solve Full", "Load a scenario first.")
+            return None
+        if self._playing:
+            self._stop_play()
+        done = []
+        for step in (self._on_solve_by_frame, self._on_fix_flip,
+                     self._on_rigid_refit, self._on_filter_all):
+            summary = step(None)
+            if summary is None:
+                return None
+            done.append(summary)
+        self._status.set_text(self._status_text() + "  [solve full: "
+                              + "; ".join(done) + "]")
+        self.fig.canvas.draw_idle()
+        return "; ".join(done)
+
+    def _on_solve_by_frame(self, _event):
+        """Solve by Frame button: solve every scenario frame on its own.
+
+        Uses the current algorithm parameters. The per-frame Computed solutions
+        are stored in each frame's document, so navigation/Play replay them.
+        Progress is shown in the status line and the canvas is flushed in chunks
+        so the long (~seconds) loop stays responsive instead of freezing
+        silently. Returns a short summary for Solve Full, or None when no frame
+        could be solved.
+        """
+        if self._scenario is None:
+            self._show_info("Solve by Frame", "Load a scenario first.")
+            return None
         if self._playing:
             self._stop_play()
         docs = self._scenario["docs"]
@@ -1227,7 +1366,7 @@ class AircraftViewer:
                 fail += 1
             if i % step == 0 or i == n - 1:
                 self._status.set_text(
-                    f"Solving all… {i + 1}/{n}"
+                    f"Solving by frame… {i + 1}/{n}"
                     + (f"  ({fail} failed)" if fail else ""))
                 self.fig.canvas.draw_idle()
                 self.fig.canvas.flush_events()
@@ -1239,12 +1378,15 @@ class AircraftViewer:
         self._set_save_all_enabled(fail == 0 and n > 0)
         self._status.set_text(
             self._status_text()
-            + f"  [solved all: {ok}/{n}"
+            + f"  [solved by frame: {ok}/{n}"
             + (f", {fail} failed" if fail else "")
             + f"; {self._params_text()}]")
         self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
+        if ok == 0:
+            return None
+        return f"solved {ok}/{n}" + (f" ({fail} failed)" if fail else "")
 
     def _on_play_toggle(self):
         """Play/Pause: auto-advance frames until the end, then stop."""
@@ -1315,15 +1457,16 @@ class AircraftViewer:
     def _on_save_all(self, _event):
         """Save one JSON combining all scenario inputs + noisy + computed data.
 
-        Enabled only after a clean Solve All, so every frame's Computed solution
+        Enabled only after every frame was solved without failure (Solve Full
+        or Solve by Frame), so every frame's Computed solution
         exists. Computed 3D / velocity / YPR are written back in the dataset's
         original (Y-up) camera frame to match the input files.
         """
         if not getattr(self, "_save_all_enabled", False) \
                 or self._scenario is None:
-            self._show_info("Save All", "Solve All for every frame first "
-                            "(Save All stays disabled until a full solution "
-                            "exists).")
+            self._show_info("Save All", "Solve every frame first (Solve Full "
+                            "or Solve by Frame; Save All stays disabled until "
+                            "a full solution exists).")
             return
         scn = self._scenario
         default = f"{scn['prefix'].rstrip('_')}_scenario_reconstruct.json"
@@ -1375,6 +1518,10 @@ class AircraftViewer:
             for src, (k3, k2) in SCENARIO_KP.items():
                 e2 = c2[k2].get("Noisy_GT")
                 ncv[src] = None if e2 is None else [e2["u"], e2["v"]]
+            et = (d.get("Tail_top_2D") or {}).get("Noisy_GT")
+            if et is not None:
+                ncv["tail_top"] = [et["u"], et["v"]]
+            for src, (k3, k2) in SCENARIO_KP.items():
                 e3 = c3[k3].get("Computed")
                 # Computed 3D back in the dataset Y-up frame.
                 cc[src] = None if e3 is None else [e3["X"], -e3["Y"], e3["Z"]]
@@ -1430,7 +1577,18 @@ class AircraftViewer:
             "camera_view": scn["views"],
             "coords_wrt_camera": scn["coords"],
             "metadata": scn["meta"],
+            # Everything below the inputs is what a re-run needs: the source,
+            # code version, every parameter set and the frame times used.
+            "scenario_source": {
+                "folder": (None if not scn.get("folder") else
+                           os.path.relpath(scn["folder"], _ROOT)),
+                "prefix": scn.get("prefix")},
+            "software": _code_version(),
             "algorithm_params": dict(self.algo_params),
+            "weight_params": dict(self.weight_params),
+            "filter_params": dict(self.filter_params),
+            "frame_times_s": [float(t) for t in
+                              tf.frame_times(docs, self.filter_params)],
             "noise_params": {
                 "seed": self._noise_seed,
                 "sigma_2D_px": self.noise_sigma["2D"],
@@ -1441,12 +1599,75 @@ class AircraftViewer:
             "computed_coord_wrt_camera": computed_coord,
             "computed_ypr_deg_wrt_camera": computed_ypr,
             "computed_camera_view": computed_camera_view,
+            "computed_rejection": [
+                None if not d.get("Rejection") else
+                _jsonable({"id": i, **d["Rejection"]})
+                for i, d in enumerate(docs)],
         }
         if filtered:
-            out["filter_params"] = dict(self.filter_params)
             out["filtered_coord_wrt_camera"] = filtered_coord
             out["filtered_ypr_deg_wrt_camera"] = filtered_ypr
             out["filtered_camera_view"] = filtered_camera_view
+        # FixFlip (when run): the computed_* entries above already hold the
+        # switched frames' chosen-branch solutions; the solver's own solutions
+        # of those frames are kept in solved_coord_wrt_camera.
+        ffb = [d.get("Flip_fix") for d in docs if d.get("Flip_fix")]
+        if ffb:
+            run = scn.get("flip_fix_run") or {}
+            frames, solved = [], []
+            for i, d in enumerate(docs):
+                b = d.get("Flip_fix")
+                frames.append(None if not b else _jsonable({
+                    "id": i, **{k: v for k, v in b.items()
+                                if k != "solved_P"}}))
+                if b and b.get("switched"):
+                    sp = b["solved_P"]
+                    solved.append({"id": i, **{
+                        src: [float(sp[j][0]), -float(sp[j][1]),
+                              float(sp[j][2])]                  # dataset frame
+                        for j, src in enumerate(SCENARIO_KP)}})
+            out["flip_fix"] = {
+                "switched_ids": [i for i, d in enumerate(docs)
+                                 if (d.get("Flip_fix") or {}).get("switched")],
+                "unrejected_ids": [i for i, d in enumerate(docs)
+                                   if (d.get("Flip_fix") or {}).get("unrejected")],
+                "fin_fit_ids": [i for i, d in enumerate(docs)
+                                if (d.get("Flip_fix") or {}).get("branch")
+                                == "fin_fit"],
+                "params": dict(run.get("params") or ff.FLIP_PARAMS),
+                "frames": frames,
+                "solved_coord_wrt_camera": solved}
+        # Rigid Refit (when run): computed_* above hold the refit poses; each
+        # frame's pose before the refit is in pre_refit_coord_wrt_camera.
+        rrb = [d.get("Rigid_refit") for d in docs if d.get("Rigid_refit")]
+        if rrb:
+            run = scn.get("rigid_refit_run") or {}
+            frames, prev = [], []
+            for i, d in enumerate(docs):
+                b = d.get("Rigid_refit")
+                frames.append(None if not b else _jsonable({
+                    "id": i, **{k: v for k, v in b.items()
+                                if k != "prev_P"}}))
+                if b:
+                    pp = b["prev_P"]
+                    prev.append({"id": i, **{
+                        src: [float(pp[j][0]), -float(pp[j][1]),
+                              float(pp[j][2])]                  # dataset frame
+                        for j, src in enumerate(SCENARIO_KP)}})
+            out["rigid_refit"] = {
+                "refit_ids": [i for i, d in enumerate(docs)
+                              if d.get("Rigid_refit")],
+                "unrejected_ids": [
+                    i for i, d in enumerate(docs)
+                    if (d.get("Rigid_refit") or {}).get("unrejected")],
+                "fin_switched_ids": [
+                    i for i, d in enumerate(docs)
+                    if (d.get("Rigid_refit") or {}).get("branch",
+                                                        "refit") != "refit"],
+                "final_geometry": _jsonable(rrb[-1].get("geometry")),
+                "params": dict(run.get("params") or rr.REFIT_PARAMS),
+                "frames": frames,
+                "pre_refit_coord_wrt_camera": prev}
         return out
 
     def _filtered_ypr_dataset(self, block):
@@ -1582,6 +1803,178 @@ class AircraftViewer:
                               + f"  [filter: {self._filter_params_text()}]")
         self.fig.canvas.draw_idle()
 
+    def _on_fix_flip(self, _event):
+        """Fix Flip button: resolve the wing up/down flip, frame by frame.
+
+        An independent step (``flip_fix.fix_flips``), run after Solve by Frame
+        and before Rigid Refit / Filter All, over EVERY solved frame, accepted or
+        rejected (a rejected frame becomes accepted only when the flip caused
+        its rejection -- see ``flip_fix.unreject_check``; otherwise Filter All
+        still ignores it).
+        Each frame is decided from that frame ALONE (no other frame, past or
+        future): by its observed fin (the 2D tail -> tail_top keypoints, when
+        the scenario has them) -- the branch (solved, roll mirror, or head/tail
+        turn) whose fin points the observed way becomes the Computed solution
+        -- or, when none does and the frame's span was unmeasured, a pose
+        refit with a free span that puts the fin the observed way
+        (``flip_fix.fin_fit``) -- else, for a nose solved against the
+        velocity, by the velocity; otherwise the frame is undecided and keeps
+        its solve.
+        Re-running it is idempotent. It invalidates any earlier filtering.
+        Returns a short summary for Solve Full (None when it did not run).
+        """
+        if self._scenario is None:
+            self._show_info("Fix Flip", "Load a scenario and solve it first.")
+            return None
+        docs = self._scenario["docs"]
+        if not any(d.get("Coordinates_3D", {}).get("P1_tail", {}).get("Computed")
+                   for d in docs):
+            self._show_info("Fix Flip", "Solve the scenario first (Solve Full "
+                            "or Solve by Frame).")
+            return None
+        if self._playing:
+            self._stop_play()
+        # Fix Flip undoes an earlier Rigid Refit (it decides from the solver's
+        # own solutions): tell the user to run it again.
+        had_refit = any(d.get("Rigid_refit") for d in docs)
+        step = max(1, len(docs) // 40)  # repaint ~40 times
+
+        def _progress(k, n):
+            if k % step == 0 or k == n:
+                self._status.set_text(f"Fixing flips… {k}/{n}")
+                self.fig.canvas.draw_idle()
+                self.fig.canvas.flush_events()
+
+        try:
+            params = dict(ff.FLIP_PARAMS)
+            res = ff.fix_flips(docs, params=params, progress=_progress)
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"fix flip failed: {exc}")
+            self.fig.canvas.draw_idle()
+            return None
+        # Recorded for Save All (reproducibility of this run).
+        self._scenario["flip_fix_run"] = {
+            "params": dict(res.get("params") or params)}
+        self._scenario.pop("rigid_refit_run", None)
+        # The filtered trajectory was built from the old solutions.
+        for d in docs:
+            d["Filtered"] = None
+        self._scenario["filtered"] = False
+        self._sync_visibility()
+        n_rej = res.get("n_switched_rejected", 0)
+        n_all = res["n_chain"] + res.get("n_rejected", 0)
+        n_unrej = res.get("n_unrejected", 0)
+        msg = (f"  [flip fix (per frame): "
+               f"{res['n_switched'] - n_rej}/{res['n_chain']} "
+               f"accepted + {n_rej}/{res.get('n_rejected', 0)} rejected "
+               f"frames switched"
+               + (f" ({n_unrej} of them now accepted)" if n_unrej else "")
+               + f"; {res.get('n_fin', 0)}/{n_all} decided by the fin, "
+               f"{res.get('n_velocity', 0)} by the velocity, "
+               f"{res.get('n_undecided', 0)} undecided")
+        conflict = res.get("fin_conflict_idx") or []
+        fin_fit = res.get("fin_fit_idx") or []
+        if fin_fit:
+            msg += (f"; {len(fin_fit)} refit to the fin with a free span "
+                    "(frames " + ", ".join(str(i + 1) for i in fin_fit[:5])
+                    + (", …" if len(fin_fit) > 5 else "") + ")")
+        if conflict:
+            msg += (f"; {len(conflict)} still contradict the fin (frames "
+                    + ", ".join(str(i + 1) for i in conflict[:5])
+                    + (", …" if len(conflict) > 5 else "") + ")")
+        if had_refit:
+            msg += "; rigid refit undone -- run Rigid Refit again"
+        self._status.set_text(self._status_text() + msg + "]")
+        self._grid.draw()
+        self.render()
+        self.fig.canvas.draw_idle()
+        return (f"flip fix: {res['n_switched']}/{n_all} switched"
+                + (f", {len(fin_fit)} fin fit" if fin_fit else ""))
+
+    def _on_rigid_refit(self, _event):
+        """Rigid Refit button: re-fit every frame's pose with a fixed size.
+
+        An independent step (``rigid_refit.refit_scenario``), run after Fix
+        Flip and before Filter All, over EVERY solved frame, accepted or
+        rejected. The aircraft is rigid, so L1 / L2 / alpha are held at a
+        CAUSAL estimate (each the median of the accepted frames' usable values
+        over the last ``refit_history_frames`` frames -- Set Filter Params; 0
+        = all frames so far -- held when that window has none) and only the
+        pose is re-fitted, seeded from each frame's current solution. This repairs the knife-edge frames where
+        the free solve traded the span for the roll (a short wing, a wrong
+        roll) -- the trajectory filter would otherwise smooth that wrong roll
+        into its neighbours. A rejected frame becomes accepted when the refit
+        cures its rejection (``flip_fix.unreject_check``).
+        Re-running it is idempotent; Fix Flip undoes it. It invalidates any
+        earlier filtering. Returns a short summary for Solve Full (None when it
+        did not run).
+        """
+        if self._scenario is None:
+            self._show_info("Rigid Refit",
+                            "Load a scenario and solve it first.")
+            return None
+        docs = self._scenario["docs"]
+        if not any(d.get("Coordinates_3D", {}).get("P1_tail", {}).get("Computed")
+                   for d in docs):
+            self._show_info("Rigid Refit", "Solve the scenario first (Solve "
+                            "Full or Solve by Frame).")
+            return None
+        if self._playing:
+            self._stop_play()
+        step = max(1, len(docs) // 40)  # repaint ~40 times
+
+        def _progress(k, n):
+            if k % step == 0 or k == n:
+                self._status.set_text(f"Rigid refit… {k}/{n}")
+                self.fig.canvas.draw_idle()
+                self.fig.canvas.flush_events()
+
+        try:
+            params = dict(rr.REFIT_PARAMS)
+            params["history_frames"] = int(
+                self.filter_params.get("refit_history_frames", 0))
+            res = rr.refit_scenario(docs, params=params, progress=_progress)
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"rigid refit failed: {exc}")
+            self.fig.canvas.draw_idle()
+            return None
+        # Recorded for Save All (reproducibility of this run).
+        self._scenario["rigid_refit_run"] = {
+            "params": dict(res.get("params") or params),
+            "final_geometry": res.get("geometry")}
+        # The filtered trajectory was built from the old solutions.
+        for d in docs:
+            d["Filtered"] = None
+        self._scenario["filtered"] = False
+        self._sync_visibility()
+        g = res["geometry"]
+        h = res["params"]["history_frames"]
+        hist = f"history {h} frames" if h else "history all frames"
+        if g is None:
+            msg = (f"  [rigid refit ({hist}): no accepted frame to take "
+                   f"the size from]")
+        else:
+            msg = (f"  [rigid refit ({hist}): {res['n_refit']} frames"
+                   f" ({res['n_rejected']} rejected"
+                   + (f", {res['n_unrejected']} of them now accepted"
+                      if res["n_unrejected"] else "")
+                   + f"); {res['n_changed_10deg']} rotated >10 deg"
+                   + (f"; {res['n_fin_switched']} turned to the fin's branch"
+                      if res.get("n_fin_switched") else "")
+                   + (f"; {res['n_failed']} fits failed"
+                      if res["n_failed"] else "")
+                   + (f"; {res['n_no_geometry']} before any size, unchanged"
+                      if res["n_no_geometry"] else "")
+                   + f"; final geometry L1 {g['L1']:.2f} m, "
+                   f"L2 {g['L2']:.2f} m, alpha {g['alpha']:.2f}]")
+        self._status.set_text(self._status_text() + msg)
+        self._grid.draw()
+        self.render()
+        self.fig.canvas.draw_idle()
+        if g is None:
+            return "rigid refit: no size"
+        return f"rigid refit: {res['n_refit']} frames"
+
     def _on_filter_all(self, _event):
         """Filter All button: temporally filter the solved scenario poses.
 
@@ -1589,15 +1982,17 @@ class AircraftViewer:
         carries a Computed solution or a Rejection). Writes a Filtered block per
         frame (filling rejected frames by prediction) without touching the raw
         Computed solve; navigation/Play then overlay the filtered trajectory.
+        Returns a short summary for Solve Full (None when it did not run).
         """
         if self._scenario is None:
-            self._show_info("Filter All", "Load and Solve All a scenario first.")
-            return
+            self._show_info("Filter All", "Load a scenario and solve it first.")
+            return None
         docs = self._scenario["docs"]
         if not any(d.get("Coordinates_3D", {}).get("P1_tail", {}).get("Computed")
                    for d in docs):
-            self._show_info("Filter All", "Solve All for the scenario first.")
-            return
+            self._show_info("Filter All", "Solve the scenario first (Solve "
+                            "Full or Solve by Frame).")
+            return None
         if self._playing:
             self._stop_play()
         try:
@@ -1605,7 +2000,7 @@ class AircraftViewer:
         except Exception as exc:  # pragma: no cover - surfaced in the GUI
             self._status.set_text(f"filter failed: {exc}")
             self.fig.canvas.draw_idle()
-            return
+            return None
         self._scenario["filtered"] = True
         # Show the FiltCmp row at once (the user can uncheck it in the grid).
         self._auto_show_variant(FILT)
@@ -1619,6 +2014,7 @@ class AircraftViewer:
         self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
+        return f"filtered {got}/{n}, {filled} predicted"
 
     def _weight_source(self):
         """Variant the weights derive from (matches the solve input)."""
@@ -1745,10 +2141,11 @@ class AircraftViewer:
     def _ask_filter_params(self):
         """Modal trajectory-filter form; returns a params dict or None.
 
-        Lists every ``trajectory_filter`` parameter: the method combo
-        (kalman / poly), the geometry_mode combo (constant / filter / per_frame),
-        the channels to filter, dt, the Kalman noise terms, the polynomial
-        window/degree, the geometry noise terms and the three behaviour toggles.
+        Lists every ``trajectory_filter`` parameter: the choice combos
+        (method, geometry_mode, orientation_model, position_noise_model,
+        unusable_policy), the channels to filter, dt, the Kalman noise terms,
+        the polynomial window/degree, the geometry noise terms, the Rigid
+        Refit history window and the behaviour toggles (incl. use_timestamps).
         Opens pre-filled with the current filter params and validates on OK.
         """
         try:
@@ -1771,20 +2168,16 @@ class AircraftViewer:
         frm.grid()
 
         row = 0
-        ttk.Label(frm, text="method").grid(row=row, column=0, sticky="w")
-        method = ttk.Combobox(frm, state="readonly",
-                              values=tf.METHOD_OPTIONS, width=12)
-        method.grid(row=row, column=1, sticky="w", padx=(8, 0))
-        method.set(cur["method"])
-        row += 1
-
-        ttk.Label(frm, text="geometry_mode").grid(row=row, column=0, sticky="w",
-                                                  pady=(6, 0))
-        geometry = ttk.Combobox(frm, state="readonly",
-                                values=tf.GEOMETRY_MODES, width=12)
-        geometry.grid(row=row, column=1, sticky="w", padx=(8, 0), pady=(6, 0))
-        geometry.set(cur["geometry_mode"])
-        row += 1
+        combos = {}
+        for key, options in tf._CHOICE_PARAMS:
+            ttk.Label(frm, text=key).grid(row=row, column=0, sticky="w",
+                                          pady=(6 if row else 0, 0))
+            box = ttk.Combobox(frm, state="readonly", values=options, width=12)
+            box.grid(row=row, column=1, sticky="w", padx=(8, 0),
+                     pady=(6 if row else 0, 0))
+            box.set(cur[key])
+            combos[key] = box
+            row += 1
 
         ttk.Label(frm, text="channels (comma)").grid(row=row, column=0,
                                                      sticky="w", pady=(6, 0))
@@ -1799,12 +2192,15 @@ class AircraftViewer:
             ("process_noise_pos", "process_noise_pos (kalman)"),
             ("process_noise_ang", "process_noise_ang (kalman)"),
             ("meas_noise_pos_m", "meas_noise_pos_m (kalman)"),
+            ("meas_noise_lateral_px", "meas_noise_lateral_px (los)"),
             ("meas_noise_ang_deg", "meas_noise_ang_deg (kalman)"),
             ("init_cov", "init_cov (kalman)"),
+            ("unusable_noise_scale", "unusable_noise_scale (downweight)"),
             ("window_size", "window_size (poly)"),
             ("poly_degree", "poly_degree (poly)"),
             ("process_noise_geom", "process_noise_geom (geom filter)"),
             ("meas_noise_geom", "meas_noise_geom (geom filter)"),
+            ("refit_history_frames", "refit_history_frames (rigid refit; 0 = all)"),
         ]
         for key, label in fields:
             ttk.Label(frm, text=label).grid(row=row, column=0, sticky="w",
@@ -1816,7 +2212,8 @@ class AircraftViewer:
             row += 1
 
         bools = {}
-        for key, label in [("fill_rejected", "fill_rejected"),
+        for key, label in [("use_timestamps", "use_timestamps"),
+                           ("fill_rejected", "fill_rejected"),
                            ("angle_unwrap", "angle_unwrap"),
                            ("reproject_update_results",
                             "reproject_update_results")]:
@@ -1829,8 +2226,8 @@ class AircraftViewer:
         result = {}
 
         def _ok():
-            params = {"method": method.get(), "channels": chan_var.get().strip(),
-                      "geometry_mode": geometry.get()}
+            params = {key: box.get() for key, box in combos.items()}
+            params["channels"] = chan_var.get().strip()
             for key, var in entries.items():
                 params[key] = var.get().strip()
             for key, var in bools.items():
@@ -1870,21 +2267,38 @@ class AircraftViewer:
         if not hasattr(self, "_reject_banner"):
             return
         rej = self.doc.get("Rejection")
+        ffb = self.doc.get("Flip_fix") or {}
+        rrb = self.doc.get("Rigid_refit") or {}
+        switched = bool(ffb.get("switched"))
+        flip = "  —  FLIP FIXED" if switched else ""
+        if switched and ffb.get("branch") == "fin_fit":
+            flip += " (fin fit)"
+        if ffb.get("unrejected") and rej:
+            flip += (" (was rejected: "
+                     + ", ".join(rej.get("flip_fix_cleared") or []) + ")")
+        if rrb:
+            flip += "  —  RIGID REFIT"
+            if rrb.get("unrejected") and rej:
+                flip += (" (was rejected: "
+                         + ", ".join(rej.get("rigid_refit_cleared") or [])
+                         + ")")
         if not rej:                                   # None / absent / cleared
-            self._reject_banner.set_text("")
+            self._reject_banner.set_color("#1f4e9c")
+            self._reject_banner.set_text(flip.lstrip("  —"))
             return
         if rej.get("reject"):
             reasons = rej.get("hard_reasons") or rej.get("reasons") or []
             self._reject_banner.set_color("#b00020")
             self._reject_banner.set_text("FRAME REJECTED  —  " +
-                                         ", ".join(reasons))
+                                         ", ".join(reasons) + flip)
         elif rej.get("soft_reasons"):
             self._reject_banner.set_color("#b8860b")
             self._reject_banner.set_text("accepted (joint constrained)  —  soft: "
-                                         + ", ".join(rej["soft_reasons"]))
+                                         + ", ".join(rej["soft_reasons"])
+                                         + flip)
         else:
             self._reject_banner.set_color("#1a7f37")
-            self._reject_banner.set_text("accepted (joint constrained)")
+            self._reject_banner.set_text("accepted (joint constrained)" + flip)
 
     def _rejection_lines(self, rej):
         """Monospace verdict/reasons/usable block for the results-view tables."""
@@ -1893,6 +2307,13 @@ class AircraftViewer:
         reasons = rej.get("reasons") or []
         if reasons:
             lines.append("Reasons      " + ", ".join(reasons))
+        cleared = rej.get("flip_fix_cleared")
+        if cleared:
+            lines.append("Cleared      " + ", ".join(cleared) + " (flip fix)")
+        cleared = rej.get("rigid_refit_cleared")
+        if cleared:
+            lines.append("Cleared      " + ", ".join(cleared)
+                         + " (rigid refit)")
         usable = rej.get("usable") or {}
         if usable:
             ok = [k for k, v in usable.items() if v]
@@ -1943,12 +2364,6 @@ class AircraftViewer:
         ttk.Checkbutton(frm, text="Input Type: Noisy", variable=noisy) \
             .grid(row=0, column=0, sticky="w", pady=(0, 8))
 
-        fix_flip = tk.BooleanVar(win)
-        fix_flip.set(bool(cur.get("fix_flip", True)))
-        ttk.Checkbutton(frm, text="Fix flip (no inverted solutions)",
-                        variable=fix_flip) \
-            .grid(row=0, column=1, sticky="w", pady=(0, 8))
-
         ttk.Label(frm, text="Head/Tail solution:") \
             .grid(row=1, column=0, sticky="w")
         combo = ttk.Combobox(frm, state="readonly",
@@ -1964,12 +2379,21 @@ class AircraftViewer:
         vel.grid(row=2, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
         vel.set(cur["velocity_source"])          # open on the last choice
 
+        # What the measured range refers to ("auto" = the document's own
+        # Range_reference, e.g. the wing midpoint for TEST4-style scenarios).
+        ttk.Label(frm, text="Range reference:") \
+            .grid(row=3, column=0, sticky="w", pady=(8, 0))
+        rref = ttk.Combobox(frm, state="readonly",
+                            values=algo.RANGE_REFERENCE_OPTIONS, width=20)
+        rref.grid(row=3, column=1, sticky="w", padx=(8, 0), pady=(8, 0))
+        rref.set(cur.get("range_reference", "auto"))
+
         # Joint-solver parameters (every algorithm parameter lives on this one
         # form; the bounds/robustness/gates apply to "joint constrained" only,
         # sigma_px/sigma_V_deg to both joint methods). A blank L1/L2/ratio bound
         # disables it. Defaults are the DEFAULT_ALGO_PARAMS defaults.
         jf = ttk.LabelFrame(frm, text="Joint-solver parameters", padding=8)
-        jf.grid(row=3, column=0, columnspan=2, sticky="we", pady=(10, 0))
+        jf.grid(row=4, column=0, columnspan=2, sticky="we", pady=(10, 0))
 
         def _fmt(x):
             return "" if x is None else f"{x:g}"
@@ -2017,9 +2441,9 @@ class AircraftViewer:
 
         def _ok():
             params = {"input_noisy": bool(noisy.get()),
-                      "fix_flip": bool(fix_flip.get()),
                       "head_tail_solution": combo.get(),
                       "velocity_source": vel.get(),
+                      "range_reference": rref.get(),
                       "loss": loss.get()}
             for key, var in entries.items():
                 params[key] = var.get().strip()
@@ -2032,9 +2456,9 @@ class AircraftViewer:
             win.destroy()
 
         ttk.Button(frm, text="OK", command=_ok) \
-            .grid(row=4, column=0, pady=(12, 0))
+            .grid(row=5, column=0, pady=(12, 0))
         ttk.Button(frm, text="Cancel", command=win.destroy) \
-            .grid(row=4, column=1, pady=(12, 0))
+            .grid(row=5, column=1, pady=(12, 0))
 
         try:
             if parent is not None:
@@ -2102,6 +2526,12 @@ class AircraftViewer:
                 gt = np.array([e["u"], e["v"]])
                 doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"] = \
                     aio.vec2(gt + rng.normal(0.0, s, size=2))
+            # Fin tip: drawn after the four keypoints so their noise is
+            # unchanged whether or not the dataset has a tail_top.
+            e = (doc.get("Tail_top_2D") or {}).get("GT")
+            if e is not None:
+                doc["Tail_top_2D"]["Noisy_GT"] = aio.vec2(
+                    np.array([e["u"], e["v"]]) + rng.normal(0.0, s, size=2))
         elif target == "Velocity":
             e = doc["Velocity_vector_3D"]["GT"]
             if e is not None:
@@ -2222,15 +2652,16 @@ class AircraftViewer:
     def _refresh_corrected_velocity(self):
         """Keep the Computed velocity slot = the live 2D-corrected velocity.
 
-        The Computed velocity is the source velocity with its image-plane
-        azimuth replaced by the clean 2D tail->nose direction (see
-        algo.corrected_velocity). Recomputing it every render -- from the source
+        The Computed velocity is the source velocity with its azimuth about
+        the line of sight fused with the 2D tail->nose axis, weighted by the
+        sigma_px / sigma_V_deg noise model (see algo.corrected_velocity).
+        Recomputing it every render -- from the source
         the algorithm parameters select (Noisy_GT or GT) -- means noise presses
         and GT edits update it immediately, without pressing Solve. A full Solve
         stores the same value, so this stays consistent with the solution.
         """
         source = "Noisy_GT" if self.algo_params.get("input_noisy") else "GT"
-        V_corr = algo.corrected_velocity(self.doc, source)
+        V_corr = algo.corrected_velocity(self.doc, source, self.algo_params)
         self.doc["Velocity_vector_3D"]["Computed"] = \
             None if V_corr is None else aio.vel(V_corr)
 
@@ -2485,7 +2916,7 @@ class AircraftViewer:
         for el, p in proj.items():
             ref = self.point2d(el, src)
             if ref is not None:
-                ax.plot([ref[0], p[0]], [ref[1], p[1]], color="#777777",
+                ax.plot([ref[0], p[0]], [ref[1], p[1]], color=SCN_COMPUTED,
                         lw=0.8, linestyle=":", zorder=1)
 
         err = self._results2d_error_text()
@@ -2652,8 +3083,9 @@ class AircraftViewer:
     def _render_scenario_results(self):
         """Error over the whole scenario in four stacked panels: 2D (Computed-vs-
         GT and the Noisy-vs-GT baseline, px), 3D (Computed-vs-GT, m), body-axis
-        angle (yaw+pitch, deg) and roll (deg). "joint constrained" rejected
-        frames are shaded red across all panels."""
+        angle (yaw+pitch, deg) and roll (deg). Every panel uses the same
+        variant colours (Noisy orange, Computed blue, Filtered dashed cyan).
+        "joint constrained" rejected frames are shaded red across all panels."""
         ax2d, ax3d = self._ax_sc2d, self._ax_sc3d
         axang, axroll = self._ax_scang, self._ax_scroll
         x, _, w, _ = AXES_RECT                      # four-panel stack
@@ -2672,7 +3104,7 @@ class AircraftViewer:
             axroll.set_visible(False)
             ax2d.set_axis_off()
             msg = ("Load a scenario (Load Scenario)" if self._scenario is None
-                   else "Press Solve All to compute the scenario")
+                   else "Press Solve Full to compute the scenario")
             ax2d.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
                       color="#555555", transform=ax2d.transAxes)
             return
@@ -2701,8 +3133,8 @@ class AircraftViewer:
         ax2d.tick_params(labelbottom=False)
 
         if show_c:
-            ax3d.plot(frames, s["e3d"], color=SCN_3D, lw=1.6,
-                      label="Computed → GT (3D)")
+            ax3d.plot(frames, s["e3d"], color=SCN_COMPUTED, lw=1.6,
+                      label="Computed → GT")
             self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
                                        label=True)
         if show_f:
@@ -2714,14 +3146,12 @@ class AircraftViewer:
 
         # Body-axis angle (yaw+pitch) panel.
         if show_c:
-            axang.plot(frames, s["body_angle"], color=SCN_BODYANG, lw=1.6,
-                       label="body angle (yaw+pitch)")
+            axang.plot(frames, s["body_angle"], color=SCN_COMPUTED, lw=1.6,
+                       label="Computed → GT")
             self._mark_rejected_frames(axang, frames, s["reject"],
                                        s["body_angle"], label=True)
         if show_f:
-            self._plot_filtered_series(axang, s, "body_angle",
-                                       label="Filtered body → GT",
-                                       pred_label="filtered (predicted)")
+            self._plot_filtered_series(axang, s, "body_angle")
         axang.set_ylabel("body angle err (°)")
         axang.grid(True, linestyle=":", alpha=0.4)
         self._legend_if_labeled(axang)
@@ -2730,13 +3160,12 @@ class AircraftViewer:
         # Roll panel (separate, since roll and body-pointing errors differ in
         # scale and in how the filter behaves on each).
         if show_c:
-            axroll.plot(frames, s["roll"], color=SCN_ROLL, lw=1.4, label="roll")
+            axroll.plot(frames, s["roll"], color=SCN_COMPUTED, lw=1.6,
+                        label="Computed → GT")
             self._mark_rejected_frames(axroll, frames, s["reject"], s["roll"],
                                        label=True)
         if show_f:
-            self._plot_filtered_series(axroll, s, "roll", color=SCN_ROLL,
-                                       label="Filtered roll → GT",
-                                       pred_label="filtered (predicted)")
+            self._plot_filtered_series(axroll, s, "roll")
         axroll.set_ylabel("roll err (°)")
         axroll.set_xlabel("frame")
         axroll.grid(True, linestyle=":", alpha=0.4)
@@ -2770,27 +3199,26 @@ class AircraftViewer:
             _yfit(axang, s["body_angle"])
             _yfit(axroll, s["roll"])
 
-    def _plot_filtered_series(self, ax, s, key, color=SCN_FILTERED,
-                              label="Filtered → GT", pred_label="filtered (predicted)"):
+    def _plot_filtered_series(self, ax, s, key):
         """Overlay the Filtered-vs-GT error for ``key`` on a scenario subplot.
 
         Plotted on the filter's own frame axis (which includes the filled
-        rejected frames) with hollow markers on the predicted frames, so the
-        gap-filling is visible against the Computed line. ``color`` / ``label``
-        let a panel carry more than one filtered series (e.g. the attitude panel
-        overlays both the filtered body-angle and the filtered roll error).
+        rejected frames) as a dashed ``SCN_FILTERED`` line -- the same in every
+        panel -- with hollow markers on the predicted frames, so the
+        gap-filling is visible against the Computed line.
         """
         f = s.get("filtered")
         if not f:
             return
         ff, fy = f["frames"], f[key]
-        ax.plot(ff, fy, color=color, lw=1.6, ls="--", label=label)
+        ax.plot(ff, fy, color=SCN_FILTERED, lw=1.6, ls="--",
+                label="Filtered → GT")
         pred = f["pred"]
         if pred.any():
             ax.plot(ff[pred], fy[pred], linestyle="none", marker="o",
                     markersize=5, markerfacecolor="none",
-                    markeredgecolor=color, markeredgewidth=1.4,
-                    label=pred_label)
+                    markeredgecolor=SCN_FILTERED, markeredgewidth=1.4,
+                    label="filtered (predicted)")
 
     # ----------------------------------- scenario dimensions results #
     def _scenario_dims_series(self):
@@ -2863,7 +3291,7 @@ class AircraftViewer:
             axal.set_visible(False)
             axbl.set_axis_off()
             msg = ("Load a scenario (Load Scenario)" if self._scenario is None
-                   else "Press Solve All to compute the scenario")
+                   else "Press Solve Full to compute the scenario")
             axbl.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
                       color="#555555", transform=axbl.transAxes)
             return
@@ -2885,7 +3313,7 @@ class AircraftViewer:
                 ax.plot(frames, s[kf], color=SCN_FILTERED, lw=1.2, ls="--",
                         label="Filtered")
             if np.isfinite(gt_mean):                 # horizontal GT reference
-                ax.axhline(gt_mean, color="#333333", lw=1.6,
+                ax.axhline(gt_mean, color=SCN_GT, lw=1.6,
                            label="GT " + fmt.format(gt_mean))
             ax.set_ylabel(ylabel)
             ax.grid(True, linestyle=":", alpha=0.4)
@@ -3019,7 +3447,7 @@ class AircraftViewer:
         rows = self._scenario_report_lines()
         if rows is None:
             msg = ("Load a scenario (Load Scenario)" if self._scenario is None
-                   else "Press Solve All to compute the scenario")
+                   else "Press Solve Full to compute the scenario")
             ax.text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
                     color="#555555", transform=ax.transAxes)
             return
@@ -3802,11 +4230,11 @@ class AircraftViewer:
             if el in gt_q and el in comp_q:
                 a, b = gt_q[el], comp_q[el]
                 ax.plot([a[0], b[0]], [a[1], b[1]], [a[2], b[2]],
-                        color="#777777", lw=0.8, linestyle=":")
+                        color=SCN_COMPUTED, lw=0.8, linestyle=":")
             if el in gt_q and el in filt_q:
                 a, b = gt_q[el], filt_q[el]
                 ax.plot([a[0], b[0]], [a[1], b[1]], [a[2], b[2]],
-                        color="#17becf", lw=0.8, linestyle=":")
+                        color=SCN_FILTERED, lw=0.8, linestyle=":")
 
         # Velocity arrows (checked variants) from the body midpoint, drawn
         # 0.8 body-lengths long so they stay near the aircraft. Noisy_GT (no 3D

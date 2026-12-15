@@ -10,19 +10,20 @@ Convention (right-handed):
     Z : "up" = X x Y, perpendicular to both body and wings -- a pilot sitting
         in the aircraft has +Z through their head
 
-The origin is the aircraft centre (the body midpoint, which by construction is
-also the wing midpoint).
+The origin is the aircraft centre, the BODY midpoint (P1+P2)/2. The wings cross
+the body at a fraction alpha of its length from the tail, so the wing midpoint
+coincides with the origin only for alpha = 0.5.
 
 The frame is always derived from the *ground-truth* 3D keypoints: GT is the
 internal reference, and every other variant (Computed) can be expressed in
 the same GT-anchored local coordinates for comparison (3D keypoints carry no
 Noisy_GT -- the noisy inputs are 2D + velocity + range only).
 
-With the synthetic geometry (body half-length b, wing half-span w) the GT
-keypoints land on the axes:
+With body half-length b, wing half-span w and crossing fraction alpha the GT
+keypoints land at (y_w = (2*alpha - 1) * b; 0 for the symmetric alpha = 0.5):
 
-    P1_tail       = ( 0, -b, 0)      P2_nose       = (0, +b, 0)
-    P3_left_wing  = (-w,  0, 0)      P4_right_wing = (+w, 0, 0)
+    P1_tail       = ( 0, -b,  0)     P2_nose       = (0, +b,  0)
+    P3_left_wing  = (-w, y_w, 0)     P4_right_wing = (+w, y_w, 0)
 
 Representation: an ``AircraftFrame`` holds ``origin`` (3,) and ``R`` (3x3),
 whose *columns* are the local X/Y/Z axes expressed in camera coordinates, so

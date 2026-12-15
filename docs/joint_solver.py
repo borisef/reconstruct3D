@@ -41,8 +41,9 @@ REJECTION. The primary output is `reject` plus `reasons` and `usable`. Reason co
                        tail/nose labels. Needs its own check because the cross-product
                        velocity residual is zero for BOTH alignments. 100% precision.
     UNDERDETERMINED    dof < 0: fewer usable keypoints than unknowns
-    BOUND_ACTIVE       a constraint is holding the solution; the value is a limit, not a
-                       measurement, and the error has partly moved into the other unknowns
+    BOUND_ACTIVE       a size / ratio constraint is holding the solution; the value is a
+                       limit, not a measurement, and the error has partly moved into the
+                       other unknowns
     FIT_INCONSISTENT   cost fails a chi-square test at p_value: a bad keypoint, swapped
                        labels, or a velocity that is not along the body (e.g. crabbing)
     NONPHYSICAL        L1, L2 or alpha outside the plausible range
@@ -54,6 +55,12 @@ REJECTION. The primary output is `reject` plus `reasons` and `usable`. Reason co
     L2_UNOBSERVABLE    short projected wing or near broadside
     ROLL_UNOBSERVABLE  near broadside: span and roll trade off against each other
     ALPHA_UNOBSERVABLE sigma_alpha above gate_sigma_alpha
+    ALPHA_AT_BOUND     alpha sits at alpha_min/max (common for a wing crossing near the
+                       tail, alpha ~ 0.1, under noise). Only alpha and L1 -- which hinges
+                       on where the wings cross the body -- are affected: on TEST4 at
+                       3 px the rotation and the range-reference point of these frames
+                       were as accurate as accepted frames, L1 was ~17% off. So they are
+                       flagged not usable instead of rejecting the frame.
     NO_REDUNDANCY      dof == 0: solvable, but the cost is identically zero so the
                        consistency check cannot run
 
@@ -76,7 +83,8 @@ Returned dict:
     sigma_alpha                 closed form sqrt(2)*sigma_px/body_px, weight-corrected
     cost                        final weighted cost; compare against dof
     dof                         expected value of cost if the model is right
-    at_bound                    any bound active -> reject the frame
+    at_bound                    any bound active (size/ratio -> reject the frame,
+                                alpha -> ALPHA_AT_BOUND, see above)
     size_at_bound,              which one, so you know which outputs are suspect
       ratio_at_bound,
       alpha_at_bound
@@ -95,7 +103,11 @@ Gates, measured over 2500 frames spanning view angles 0-90 deg at 0.5 px noise
     body_px < 120            catches 72% of bad L1   (fires on 13% of frames)
     view angle < 8 deg       catches 52% of bad L1
     view angle > 80 deg      catches 89% of bad L2
-    any bound active         0% false alarms -- always reject
+    any size/ratio bound     0% false alarms -- always reject
+These are geometric thresholds calibrated at 0.5 px; they are not rescaled with
+sigma_px (the L1 error also depends on the velocity noise and the view angle, so it
+does not follow body_px/sigma_px alone). A consumer that fuses frames (e.g. the
+trajectory filter) can down-weight rather than drop the outputs they flag.
 Nose-on and broadside fail for different reasons: nose-on foreshortens the body so
 L1 is not measurable, while broadside keeps the projection healthy but makes wingspan
 trade off against roll. A projected-length gate alone will not catch broadside.
@@ -113,25 +125,36 @@ _W_COUNT = 0.1      # a point with weight below this is not counted in dof
 _BOUND_TOL = 1e-4   # distance from a bound at which it counts as active
 
 
-def _local_points(L1, L2, alpha):
-    """Keypoints in the aircraft frame: x = right wing, y = nose, z = up, origin = body centre."""
+RANGE_REFERENCES = ("body_center", "wing_center")
+
+
+def _local_points(L1, L2, alpha, range_reference="body_center"):
+    """Keypoints in the aircraft frame: x = right wing, y = nose, z = up.
+
+    The origin is the point the range D is measured to: the body centre
+    (``"body_center"``, the paper's convention) or the wing midpoint / body-wing
+    crossing (``"wing_center"``, e.g. datasets whose range is to the wing centre).
+    """
     yw = (alpha - 0.5) * L1
-    return np.array([[0.0, -L1/2, 0.0],        # 1 tail
-                     [0.0, +L1/2, 0.0],        # 2 nose
-                     [-L2/2, yw, 0.0],         # 3 left tip
-                     [+L2/2, yw, 0.0]])        # 4 right tip
+    P = np.array([[0.0, -L1/2, 0.0],           # 1 tail
+                  [0.0, +L1/2, 0.0],           # 2 nose
+                  [-L2/2, yw, 0.0],            # 3 left tip
+                  [+L2/2, yw, 0.0]])           # 4 right tip
+    if range_reference == "wing_center":
+        P[:, 1] -= yw
+    return P
 
 
 def _unpack(th, D):
     R = Rot.from_rotvec(th[:3]).as_matrix()
     d = np.array([th[3], th[4], 1.0])
-    t = D * d / np.linalg.norm(d)                        # |t| = D exactly
+    t = D * d / np.linalg.norm(d)                        # |t| = D exactly (range reference point)
     return R, t, D*np.exp(th[5]), D*np.exp(th[5]-th[6]), th[7]
 
 
-def _residuals(th, uv, Vhat, D, s_uv, s_V, w):
+def _residuals(th, uv, Vhat, D, s_uv, s_V, w, range_reference="body_center"):
     R, t, L1, L2, alpha = _unpack(th, D)
-    P = _local_points(L1, L2, alpha) @ R.T + t
+    P = _local_points(L1, L2, alpha, range_reference) @ R.T + t
     if np.any(P[:, 2] <= 0):                             # behind the camera: push the solver back
         return np.full(11, 1e6)
     # weight w_i scales point i's residual, i.e. that point is treated as having noise s_uv / w_i
@@ -174,14 +197,20 @@ def solve_joint(kp_px, V, D, f, cx, cy,
                 ratio_max=3.0, L1_range=None, L2_range=None, alpha_range=(0.0, 1.0),
                 loss='linear', f_scale=3.0,
                 p_value=1e-3, cond_max=1e7, plausible_L=(0.5, 200.0),
-                gate_px=120.0, gate_angle_deg=(8.0, 80.0), gate_sigma_alpha=0.05):
+                gate_px=120.0, gate_angle_deg=(8.0, 80.0), gate_sigma_alpha=0.05,
+                range_reference="body_center"):
     """
     Geometry
       kp_px       (4,2) pixel keypoints, order: tail, nose, left wingtip, right wingtip.
                   Left/right must be consistent; swapping them flips the roll axis.
       V           (3,) velocity in camera coordinates. Only its direction is used.
-      D           range to the body centre [m].
+      D           range [m] to the point named by ``range_reference``.
       f, cx, cy   intrinsics in pixels.
+      range_reference
+                  'body_center' (default, the paper's convention: D is the range to
+                  (P1+P2)/2) or 'wing_center' (D is the range to the wing midpoint,
+                  i.e. the body-wing crossing). Using the wrong one shifts the whole
+                  solution along the line of sight by up to |alpha - 0.5| * L1.
 
     Noise model
       sigma_px    localisation accuracy [px] of a keypoint whose score is 1.
@@ -254,6 +283,8 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         raise ValueError("D must be a positive range in metres")
     if not np.isfinite(kp).all():
         raise ValueError("kp_px contains non-finite values")
+    if range_reference not in RANGE_REFERENCES:
+        raise ValueError(f"range_reference must be one of {RANGE_REFERENCES}, got {range_reference!r}")
 
     uv = np.c_[(kp[:, 0]-cx)/f, (kp[:, 1]-cy)/f]
     s_uv, s_V = sigma_px/f, np.deg2rad(sigma_V_deg)
@@ -278,7 +309,9 @@ def solve_joint(kp_px, V, D, f, cx, cy,
     L2_0 = float(np.clip(L2_0, 1e-4*D, 0.5*D))
     b = uv[1] - uv[0]
     a0 = float(np.clip((0.5*(uv[2]+uv[3]) - uv[0]) @ b / max(b @ b, 1e-18), 0.0, 1.0))
-    th0 = np.r_[Rot.from_matrix(R0).as_rotvec(), 0.5*(uv[0]+uv[1]),
+    # image of the range reference point: body midpoint, or the wing crossing on the body
+    uv_ref = 0.5*(uv[0]+uv[1]) if range_reference == "body_center" else uv[0] + a0*b
+    th0 = np.r_[Rot.from_matrix(R0).as_rotvec(), uv_ref,
                 np.log(L1_0/D), np.log(L1_0/L2_0), a0]
 
     # ---- bounds ----
@@ -298,8 +331,11 @@ def solve_joint(kp_px, V, D, f, cx, cy,
 
     # ---- solve ----
     sol = least_squares(_residuals, th0, method='trf', bounds=(lo, hi), x_scale='jac',
-                        loss=loss, f_scale=f_scale, args=(uv, Vhat, D, s_uv, s_V, w))
-    R, t, L1, L2, alpha = _unpack(sol.x, D)
+                        loss=loss, f_scale=f_scale,
+                        args=(uv, Vhat, D, s_uv, s_V, w, range_reference))
+    R, t_ref, L1, L2, alpha = _unpack(sol.x, D)
+    P = _local_points(L1, L2, alpha, range_reference) @ R.T + t_ref
+    t = 0.5*(P[0] + P[1])                                # body centre (reported as before)
 
     # ---- which bounds ended up active ----
     def _active(i):
@@ -351,7 +387,7 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         hard.append('BODY_AXIS_FLIPPED')
     if dof < 0:
         hard.append('UNDERDETERMINED')
-    if at_bound:
+    if size_at_bound or ratio_at_bound:
         hard.append('BOUND_ACTIVE')          # report the value as a limit, never as a measurement
     if not L2_in_range:
         hard.append('L2_RANGE_NOT_MET')
@@ -377,12 +413,14 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         soft.append('ROLL_UNOBSERVABLE')     # at broadside span and roll trade off against each other
     if sigma_alpha >= gate_sigma_alpha:
         soft.append('ALPHA_UNOBSERVABLE')
+    if alpha_at_bound:
+        soft.append('ALPHA_AT_BOUND')        # alpha (and so L1) is a limit, not a measurement
 
     reject = bool(hard)
     usable = dict(
-        L1=not reject and 'L1_UNOBSERVABLE' not in soft,
+        L1=not (reject or alpha_at_bound) and 'L1_UNOBSERVABLE' not in soft,
         L2=not reject and 'L2_UNOBSERVABLE' not in soft,
-        alpha=not reject and 'ALPHA_UNOBSERVABLE' not in soft,
+        alpha=not (reject or alpha_at_bound) and 'ALPHA_UNOBSERVABLE' not in soft,
         rotation=not reject and 'ROLL_UNOBSERVABLE' not in soft,
         position=not reject,
     )
@@ -390,9 +428,9 @@ def solve_joint(kp_px, V, D, f, cx, cy,
     return dict(
         reject=reject, reasons=hard + soft, hard_reasons=hard, soft_reasons=soft,
         usable=usable, axis_dot=axis_dot, cost_threshold=cost_threshold,
-        L1=L1, L2=L2, alpha=alpha, R=R, t=t,
+        L1=L1, L2=L2, alpha=alpha, R=R, t=t, t_ref=t_ref, range_reference=range_reference,
         rvec=Rot.from_matrix(R).as_rotvec(),
-        P=_local_points(L1, L2, alpha) @ R.T + t,
+        P=P,
         sigma_L1=sL1, sigma_L2=sL2, sigma_alpha=sigma_alpha,
         cost=float(2*sol.cost), dof=dof, success=bool(sol.success),
         weights=w, n_eff_points=float(np.sum(w)),

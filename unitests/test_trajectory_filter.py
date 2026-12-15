@@ -5,12 +5,14 @@ import os
 
 import numpy as np
 import pytest
+import matplotlib.colors as mcolors
 import matplotlib.pyplot as plt
 
 import aircraft_io as aio
 import reconstruction_utils as ru
 import main as algo
 import trajectory_filter as tf
+import viewer as viewer_mod
 from viewer import AircraftViewer, FILT, COLUMNS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -334,7 +336,7 @@ def test_filtcmp_renders_in_all_views(viewer):
 def test_results_views_respond_to_grid(viewer):
     from viewer import KEYPOINTS
     _load_mini_scenario(viewer)
-    viewer._on_solve_all(None)                 # auto-shows Computed
+    viewer._on_solve_by_frame(None)   # auto-shows Computed
     viewer._on_view("2D results")
     n_all = len(viewer.ax.lines)
     # uncheck Computed on every 2D keypoint column -> its markers disappear
@@ -346,7 +348,7 @@ def test_results_views_respond_to_grid(viewer):
 
 def test_scenario_dims_view_renders(viewer):
     _load_mini_scenario(viewer)
-    viewer._on_solve_all(None)
+    viewer._on_solve_by_frame(None)
     s = viewer._scenario_dims_series()
     # Now carries predicted values AND the GT reference for each dimension.
     assert s is not None
@@ -371,8 +373,8 @@ def _set_variant_cells(viewer, variant, on):
 
 def test_scenario_results_curves_follow_grid(viewer):
     _load_mini_scenario(viewer)
-    viewer._on_solve_all(None)                 # auto-shows Computed
-    viewer._on_filter_all(None)                # auto-shows FiltCmp
+    viewer._on_solve_by_frame(None)   # auto-shows Computed
+    viewer._on_filter_all(None)        # auto-shows FiltCmp
     viewer._on_view("Scenario results")
 
     def labels():
@@ -385,15 +387,17 @@ def test_scenario_results_curves_follow_grid(viewer):
     assert "Computed → GT" in both and "Filtered → GT" in both
     assert "Noisy_GT → GT (baseline)" in both
     # Roll lives in its own (4th) panel now.
-    assert "roll" in both and "Filtered roll → GT" in both
     assert viewer._ax_scroll.get_visible()
+    # Every panel carries the same Computed / Filtered entries.
+    for ax in viewer._scn_axes():
+        lab = set(ax.get_legend_handles_labels()[1])
+        assert {"Computed → GT", "Filtered → GT"} <= lab
 
     # Toggle the Cmp row off -> all Computed curves vanish, Filtered stays.
     _set_variant_cells(viewer, "Computed", False)
     viewer.render()
     off_c = labels()
-    assert "Computed → GT" not in off_c and "Computed → GT (3D)" not in off_c
-    assert "body angle (yaw+pitch)" not in off_c
+    assert "Computed → GT" not in off_c
     assert "Filtered → GT" in off_c
     assert "Noisy_GT → GT (baseline)" in off_c     # baseline is always drawn
 
@@ -402,13 +406,49 @@ def test_scenario_results_curves_follow_grid(viewer):
     viewer.render()
     off_both = labels()
     assert "Filtered → GT" not in off_both
-    assert "Filtered body → GT" not in off_both
     assert "Noisy_GT → GT (baseline)" in off_both
+
+
+def _line_colors(ax):
+    """{legend label: set of hex colours} of an axes' labelled lines."""
+    out = {}
+    for ln in ax.get_lines():
+        lab = ln.get_label()
+        if not lab.startswith("_"):
+            out.setdefault(lab, set()).add(mcolors.to_hex(ln.get_color()))
+    return out
+
+
+def test_scenario_plots_share_the_variant_colours(viewer):
+    # Noisy / Computed / Filtered have one colour each in every scenario panel
+    # (the filtered roll line used to take the roll colour).
+    _load_mini_scenario(viewer)
+    viewer._on_solve_by_frame(None)
+    viewer._on_filter_all(None)
+    want = {"Noisy_GT → GT (baseline)": {viewer_mod.SCN_NOISY},
+            "Computed → GT": {viewer_mod.SCN_COMPUTED},
+            "Filtered → GT": {viewer_mod.SCN_FILTERED},
+            "Computed": {viewer_mod.SCN_COMPUTED},
+            "Filtered": {viewer_mod.SCN_FILTERED}}
+    seen = set()
+    for view, axes in (("Scenario results", viewer._scn_axes()),
+                       ("Scenario: Dimensions", viewer._scn_axes()[:3])):
+        viewer._on_view(view)
+        for ax in axes:
+            for lab, cols in _line_colors(ax).items():
+                if lab in want:
+                    assert cols == want[lab], (view, lab, cols)
+                    seen.add(lab)
+                elif lab.startswith("GT"):
+                    assert cols == {viewer_mod.SCN_GT}
+    assert seen == set(want)
+    assert len({viewer_mod.SCN_NOISY, viewer_mod.SCN_COMPUTED,
+                viewer_mod.SCN_FILTERED, viewer_mod.SCN_GT}) == 4
 
 
 def test_scenario_dims_curves_follow_grid(viewer):
     _load_mini_scenario(viewer)
-    viewer._on_solve_all(None)
+    viewer._on_solve_by_frame(None)
     viewer._on_filter_all(None)
     viewer._on_view("Scenario: Dimensions")
 
@@ -424,7 +464,7 @@ def test_scenario_dims_curves_follow_grid(viewer):
 
 def test_scenario_report_view_renders(viewer):
     _load_mini_scenario(viewer)
-    viewer._on_solve_all(None)
+    viewer._on_solve_by_frame(None)
     viewer._on_filter_all(None)
     viewer._on_view("Scenario: Report")            # must not raise
     txt = " ".join(t.get_text() for t in viewer.ax.texts)
@@ -434,10 +474,87 @@ def test_scenario_report_view_renders(viewer):
     assert "2D beats noise" in txt
 
 
-def test_solve_all_clears_stale_filter(viewer):
+def test_solve_by_frame_clears_stale_filter(viewer):
     docs = _load_mini_scenario(viewer)
     viewer._on_filter_all(None)
     assert viewer._scenario.get("filtered") is True
-    viewer._on_solve_all(None)
+    viewer._on_solve_by_frame(None)
     assert viewer._scenario.get("filtered") is False
     assert all(d.get("Filtered") is None for d in docs)
+
+
+# --------------------------------------------------------------------------- #
+# GUI: Solve Full = Solve by Frame -> Fix Flip -> Rigid Refit -> Filter All
+# --------------------------------------------------------------------------- #
+_PIPELINE = ("_on_solve_by_frame", "_on_fix_flip", "_on_rigid_refit",
+             "_on_filter_all")
+
+
+def _fake_steps(viewer, monkeypatch, fail=None):
+    """Replace the four step handlers by recorders; ``fail`` returns None."""
+    calls = []
+    for name in _PIPELINE:
+        def step(_e, name=name):
+            calls.append(name)
+            return None if name == fail else name[4:]
+        monkeypatch.setattr(viewer, name, step)
+    return calls
+
+
+def test_solve_full_requires_a_scenario(viewer, monkeypatch):
+    shown = []
+    monkeypatch.setattr(viewer, "_show_info", lambda t, m: shown.append(t))
+    calls = _fake_steps(viewer, monkeypatch)
+    assert viewer._on_solve_full(None) is None
+    assert shown == ["Solve Full"] and calls == []
+
+
+def test_solve_full_runs_the_four_steps_in_order(viewer, monkeypatch):
+    _load_mini_scenario(viewer)
+    calls = _fake_steps(viewer, monkeypatch)
+    assert viewer._on_solve_full(None) == \
+        "solve_by_frame; fix_flip; rigid_refit; filter_all"
+    assert calls == list(_PIPELINE)
+    assert viewer._status.get_text().endswith(
+        "[solve full: solve_by_frame; fix_flip; rigid_refit; filter_all]")
+
+
+def test_solve_full_stops_at_the_first_failed_step(viewer, monkeypatch):
+    _load_mini_scenario(viewer)
+    calls = _fake_steps(viewer, monkeypatch, fail="_on_fix_flip")
+    viewer._status.set_text("fix flip failed: boom")
+    assert viewer._on_solve_full(None) is None
+    assert calls == ["_on_solve_by_frame", "_on_fix_flip"]
+    assert viewer._status.get_text() == "fix flip failed: boom"   # kept
+
+
+def test_solve_full_equals_pressing_the_four_buttons(viewer):
+    import json
+    docs = _load_mini_scenario(viewer)
+    n = len(docs)
+
+    def snapshot():
+        return [json.dumps(viewer_mod._jsonable(
+            {k: d.get(k) for k in ("Coordinates_3D", "Rejection", "Flip_fix",
+                                   "Rigid_refit", "Filtered")}),
+            sort_keys=True) for d in docs]
+
+    summary = viewer._on_solve_full(None)
+    assert summary.startswith(f"solved {n}/{n}; flip fix: ")
+    assert "; rigid refit: " in summary
+    assert summary.split("; ")[-1].startswith(f"filtered {n}/{n}")
+    assert viewer._status.get_text().endswith(f"[solve full: {summary}]")
+    assert viewer._scenario["filtered"] is True
+    assert {"flip_fix_run", "rigid_refit_run"} <= set(viewer._scenario)
+    assert viewer._save_all_enabled
+    full = snapshot()
+    for name in _PIPELINE:                      # the same four, one at a time
+        assert getattr(viewer, name)(None) is not None
+    assert snapshot() == full
+
+
+def test_solve_buttons_labels_and_weight(viewer):
+    assert viewer._btn_solve_full.label.get_text() == "Solve\nFull"
+    assert viewer._btn_solve_full.label.get_fontweight() == "bold"
+    assert viewer._btn_solve_by_frame.label.get_text() == "Solve by\nFrame"
+    assert viewer._btn_solve_by_frame.label.get_fontweight() == "normal"

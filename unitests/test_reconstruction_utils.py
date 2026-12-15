@@ -146,27 +146,100 @@ def test_compute_6dof_Y_column_is_body_direction():
 
 # ── 2D-corrected velocity ──────────────────────────────────────────────────────
 
-def test_correct_velocity_keeps_magnitude_and_depth():
-    V = np.array([3.0, 4.0, 10.0])
-    out = ru.correct_velocity_with_2d(V, du=0.0, dv=0.02)
-    # magnitude preserved; depth (Vz) untouched; in-plane azimuth from 2D (+v)
-    assert np.linalg.norm(out) == pytest.approx(np.linalg.norm(V))
-    assert out[2] == pytest.approx(10.0)
-    assert out[0] == pytest.approx(0.0, abs=1e-12)
-    assert out[1] > 0
+def _body_rays(c, b, L=10.0):
+    P1, P2 = c - 0.5 * L * b, c + 0.5 * L * b
+    return P1[:2] / P1[2], P2[:2] / P2[2]
+
+
+def _angle_deg(a, b):
+    return np.degrees(np.arccos(np.clip(ru._normalize(a) @ ru._normalize(b), -1, 1)))
+
+
+def test_correct_velocity_exact_off_axis():
+    """Perspective-exact: a velocity along the true body is returned unchanged,
+    also far off-axis (the old orthographic azimuth swap erred there)."""
+    rng = np.random.default_rng(0)
+    for _ in range(50):
+        b = ru._normalize(rng.normal(size=3))
+        c = np.array([rng.uniform(-150, 150), rng.uniform(-150, 150), 3000.0])
+        uv1, uv2 = _body_rays(c, b)
+        out = ru.correct_velocity_with_2d(200 * b, uv1, uv2)
+        assert _angle_deg(out, b) < 1e-4                  # old: up to ~1 deg
+
+
+def test_correct_velocity_replaces_azimuth_keeps_tilt_and_magnitude():
+    b = ru._normalize([1.0, 0.3, 0.8])
+    c = np.array([20.0, -10.0, 3000.0])
+    uv1, uv2 = _body_rays(c, b)
+    m = ru._normalize(c)
+    # rotate b about the line of sight: wrong azimuth, same depth tilt
+    V = 150 * (ru.Rotation.from_rotvec(np.deg2rad(20) * m).as_matrix() @ b)
+    out = ru.correct_velocity_with_2d(V, uv1, uv2)
+    assert np.linalg.norm(out) == pytest.approx(150.0)
+    assert _angle_deg(out, b) < 0.05                      # azimuth from 2D
+    d1, d2 = np.r_[uv1, 1.0], np.r_[uv2, 1.0]
+    mm = ru._normalize(ru._normalize(d1) + ru._normalize(d2))
+    assert out @ mm == pytest.approx(V @ mm)              # depth tilt kept
+
 
 def test_correct_velocity_uses_oriented_2d_direction():
-    V = np.array([3.0, 4.0, 10.0])
-    fwd = ru.correct_velocity_with_2d(V, du=0.02, dv=0.0)
-    bwd = ru.correct_velocity_with_2d(V, du=-0.02, dv=0.0)
+    b = ru._normalize([1.0, 0.0, 0.5])
+    c = np.array([0.0, 0.0, 3000.0])
+    uv1, uv2 = _body_rays(c, b)
+    V = 100 * ru._normalize([0.2, 1.0, 0.5])
+    fwd = ru.correct_velocity_with_2d(V, uv1, uv2)
+    bwd = ru.correct_velocity_with_2d(V, uv2, uv1)
     # sign of the 2D step flips the in-plane direction (no 180 ambiguity)
     assert fwd[0] > 0 and bwd[0] < 0
 
+
+def test_correct_velocity_fusion_weights():
+    b = ru._normalize([1.0, 0.3, 0.8])
+    c = np.array([0.0, 0.0, 3000.0])
+    uv1, uv2 = _body_rays(c, b)
+    V = 100 * (ru.Rotation.from_rotvec(np.deg2rad(10) * ru._normalize(c))
+               .as_matrix() @ b)
+    step = np.linalg.norm(np.subtract(uv2, uv1))
+    sig_uv = step / 50.0                                 # 2D azimuth ~1.6 deg
+    full = ru.correct_velocity_with_2d(V, uv1, uv2)
+    zero = ru.correct_velocity_with_2d(V, uv1, uv2, sigma_uv=0.0, sigma_v=0.01)
+    keep = ru.correct_velocity_with_2d(V, uv1, uv2, sigma_uv=sig_uv, sigma_v=0.0)
+    fused = ru.correct_velocity_with_2d(V, uv1, uv2, sigma_uv=sig_uv,
+                                        sigma_v=np.deg2rad(1.6))
+    assert np.allclose(zero, full)                       # exact 2D wins
+    assert np.allclose(keep, V)                          # exact velocity wins
+    # comparable noise: in between, closer to b than V is
+    assert 0.5 < _angle_deg(fused, b) < _angle_deg(V, b) - 0.5
+    assert np.linalg.norm(fused) == pytest.approx(100.0)
+
+
+def test_correct_velocity_fusion_reduces_error_under_noise():
+    """Statistically: with 3 px / 1 deg noise plain replacement doubles the
+    velocity error; the inverse-variance fusion does not."""
+    rng = np.random.default_rng(1)
+    fx, sp, sv = 58671.0, 3.0, np.deg2rad(1.0)
+    e_raw, e_rep, e_fus = [], [], []
+    for _ in range(1500):
+        b = ru._normalize(rng.normal(size=3))
+        c = np.array([0.0, 0.0, rng.uniform(2600, 6200)])
+        uv1, uv2 = (u + rng.normal(scale=sp / fx, size=2) for u in _body_rays(c, b))
+        axis = ru._normalize(np.cross(b, rng.normal(size=3)))
+        V = ru.Rotation.from_rotvec(axis * sv * abs(rng.normal())).as_matrix() @ b
+        e_raw.append(_angle_deg(V, b))
+        e_rep.append(_angle_deg(ru.correct_velocity_with_2d(V, uv1, uv2), b))
+        e_fus.append(_angle_deg(ru.correct_velocity_with_2d(
+            V, uv1, uv2, sigma_uv=sp / fx, sigma_v=sv), b))
+    assert np.mean(e_rep) > 1.5 * np.mean(e_raw)
+    assert np.mean(e_fus) < 1.1 * np.mean(e_raw)
+
+
 def test_correct_velocity_degenerate_returns_input():
     V = np.array([3.0, 4.0, 10.0])
-    assert np.allclose(ru.correct_velocity_with_2d(V, 0.0, 0.0), V)   # no 2D step
-    Vz = np.array([0.0, 0.0, 5.0])                                    # nose-on
-    assert np.allclose(ru.correct_velocity_with_2d(Vz, 0.01, 0.0), Vz)
+    assert np.allclose(ru.correct_velocity_with_2d(V, (0.0, 0.0), (0.0, 0.0)), V)
+    # velocity along the line of sight: no azimuth to correct
+    Vlos = np.array([0.0, 0.0, 5.0])
+    assert np.allclose(ru.correct_velocity_with_2d(Vlos, (-1e-3, 0.0), (1e-3, 0.0)),
+                       Vlos)
 
 
 # ── enforce_upright: the flip fix (planar up/down ambiguity) ─────────────────────
@@ -229,3 +302,90 @@ def test_enforce_upright_acts_only_on_the_up_direction():
     out = ru.enforce_upright(H1, H2, H3, H4)
     for a, b in zip(out, (H1, H2, H3, H4)):
         assert np.allclose(a, b)                           # untouched
+
+
+def _cross_pose(R, t, L1=10.0, L2=20.0, alpha=0.1):
+    yw = (alpha - 0.5) * L1
+    loc = np.array([[0.0, -L1 / 2, 0.0], [0.0, L1 / 2, 0.0],
+                    [-L2 / 2, yw, 0.0], [L2 / 2, yw, 0.0]])
+    return tuple(loc @ R.T + t)
+
+
+def _inverted_poses(n, seed=0):
+    rng = np.random.default_rng(seed)
+    out = []
+    while len(out) < n:
+        R = ru.Rotation.random(random_state=rng).as_matrix()
+        t = np.array([rng.uniform(-50, 50), rng.uniform(-50, 50), 3000.0])
+        P = _cross_pose(R, t)
+        if ru.is_upright(*P) is False:
+            out.append(P)
+    return out
+
+
+def test_upright_mirror_is_rigid():
+    """The mirror keeps body, wing midpoint, span and wing/body angle exactly
+    (the old depth reflection about the BODY centre moved the wing midpoint off
+    the body line by metres and broke wing-perpendicular-to-body)."""
+    for P1, P2, P3, P4 in _inverted_poses(50):
+        Q3, Q4 = ru.upright_mirror(P1, P2, P3, P4)
+        b = ru._normalize(P2 - P1)
+        assert np.allclose(0.5 * (Q3 + Q4), 0.5 * (P3 + P4))
+        assert np.linalg.norm(Q4 - Q3) == pytest.approx(np.linalg.norm(P4 - P3))
+        assert np.dot(Q4 - Q3, b) == pytest.approx(np.dot(P4 - P3, b), abs=1e-9)
+
+
+def test_enforce_upright_output_is_rigid_whenever_it_fires():
+    for P in _inverted_poses(200, seed=1):
+        out = ru.enforce_upright(*P)
+        if np.allclose(out[2], P[2]):
+            continue
+        assert ru.is_upright(*out)
+        assert np.allclose(out[0], P[0]) and np.allclose(out[1], P[1])
+        b = ru._normalize(P[1] - P[0])
+        w = out[3] - out[2]
+        assert abs(np.dot(w, b)) < 1e-9                       # wing still _|_ body
+        assert np.linalg.norm(w) == pytest.approx(20.0)
+        M = 0.5 * (out[2] + out[3])
+        assert np.linalg.norm(np.cross(M - P[0], b)) < 1e-9   # on the body line
+
+
+def test_enforce_upright_knife_edge_mirror_keeps_projection():
+    """Body in the image plane: the mirror is image-equivalent up to a
+    second-order perspective term (~0.35 px here), so a 1 px tolerance accepts it."""
+    t = np.array([0.0, 0.0, 3000.0])
+    body = ru._normalize([1.0, 0.2, 0.0])
+    wing = ru._normalize(np.cross(ru.CAMERA_UP, body))       # inverted
+    wing = ru._normalize(wing + 0.3 * np.cross(body, wing))  # not exactly edge-on
+    R = np.column_stack([wing, body, np.cross(wing, body)])
+    P = _cross_pose(R, t)
+    assert ru.is_upright(*P) is False
+    tol = 1.0 / 58671.0                                      # 1 px
+    out = ru.enforce_upright(*P, max_shift=tol)
+    assert ru.is_upright(*out)
+    proj = lambda X: X[:2] / X[2]
+    for a, b in zip(out[2:], P[2:]):
+        assert np.linalg.norm(proj(a) - proj(b)) < tol
+
+
+def test_enforce_upright_keeps_inverted_pose_the_image_supports():
+    """Body well out of the image plane: the mirror would move the wingtips by
+    many pixels, so with a tolerance the inverted solution is kept."""
+    R = ru.Rotation.from_euler("xyz", [30.0, 30.0, 150.0], degrees=True).as_matrix()
+    P = _cross_pose(R, np.array([0.0, 0.0, 3000.0]))
+    assert ru.is_upright(*P) is False
+    cand = ru.upright_mirror(*P)
+    assert ru.is_upright(P[0], P[1], *cand)                  # an upright mirror exists
+    proj = lambda X: X[:2] / X[2]
+    shift = max(np.linalg.norm(proj(c) - proj(p)) for c, p in zip(cand, P[2:]))
+    tol = 3 * 3.0 / 58671.0                                   # 3 sigma at 3 px
+    assert shift > 10 * tol                                  # ~94 px
+    assert ru.is_upright(*ru.enforce_upright(*P))            # no tolerance: mirrored
+    out = ru.enforce_upright(*P, max_shift=tol)
+    for a, b in zip(out, P):
+        assert np.allclose(a, b)
+
+
+def test_is_upright_degenerate():
+    z = np.zeros(3)
+    assert ru.is_upright(z, z, z, z) is None

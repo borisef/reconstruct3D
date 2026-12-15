@@ -780,8 +780,8 @@ $\mathrm{cond}(J) < 10^7$ as the safety net.
 > - `BODY_AXIS_FLIPPED` — $(R\,\vec{e}_y) \cdot \hat{v} \le 0$; almost always
 >   exchanged tail/nose labels.
 > - `UNDERDETERMINED` — dof < 0: fewer usable keypoints than unknowns.
-> - `BOUND_ACTIVE` — a constraint is holding the solution; report the value as a
->   limit, never as a measurement.
+> - `BOUND_ACTIVE` — a size or ratio constraint is holding the solution; report the
+>   value as a limit, never as a measurement.
 > - `FIT_INCONSISTENT` — the cost fails the $\chi^2$ test: a bad keypoint, or a
 >   velocity not along the body.
 > - `NONPHYSICAL` — $L_1$, $L_2$ or $\alpha$ outside the plausible range.
@@ -793,6 +793,9 @@ $\mathrm{cond}(J) < 10^7$ as the safety net.
 > - `L2_UNOBSERVABLE`, `ROLL_UNOBSERVABLE` — wingspan $< 120\,\text{px}$ or view
 >   angle $> 80°$.
 > - `ALPHA_UNOBSERVABLE` — $\sqrt{2}\,\sigma_{\text{px}}/b_{\text{px}} > 0.05$.
+> - `ALPHA_AT_BOUND` — $\alpha$ clamped at its bound; drop $\alpha$ and $L_1$, keep
+>   the rotation and position (implementation change: these frames had rotation and
+>   range-point errors matching accepted frames).
 > - `NO_REDUNDANCY` — dof = 0: solvable, but the cost is identically zero and the
 >   consistency check cannot run.
 

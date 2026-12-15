@@ -3,6 +3,546 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-15 — GUI: Solve Full runs the whole scenario pipeline
+
+### Cause
+- A scenario took four clicks, in a fixed order: Solve All, Fix Flip,
+  Rigid Refit, Filter All.
+- The name "Solve All" no longer said what the button does: it solves each
+  frame on its own, as the first of the four steps.
+
+### Method
+- `GUI/viewer.py`:
+  - "Solve All" is renamed "Solve by Frame" (`_btn_solve_by_frame`,
+    `_on_solve_by_frame`). Its label is no longer bold.
+  - New bold "Solve Full" button (`_on_solve_full`). It runs Solve by Frame →
+    Fix Flip → Rigid Refit → Filter All with the current parameters, the same
+    code the four buttons run.
+  - Each step handler now returns a short summary, or None when it did not
+    run (no scenario, nothing solved, an exception).
+  - Solve Full stops at the first None and keeps that step's message in the
+    status line. Otherwise the status line reads
+    `[solve full: solved n/n; flip fix: k/n switched; rigid refit: n frames;
+    filtered n/n, m predicted]`.
+- Row 2 of the scenario buttons, with a small gap between groups:
+  - Solve Full | Solve by Frame, Fix Flip, Rigid Refit, Filter All | Save All
+  - Buttons are 0.044 wide with 0.012 group gaps. Row 2 therefore ends at
+    x = 0.319, clear of the roll panel's y-label.
+- Prompts and placeholders now name Solve Full / Solve by Frame.
+
+### Results
+- New tests:
+  - Solve Full runs the four steps in order;
+  - it stops at the first failed step;
+  - it needs a loaded scenario;
+  - its output is identical to pressing the four buttons one at a time;
+  - the button labels and bold weights;
+  - the row layout, including that every label fits inside its button.
+- TEST4 frames 4840–4959 with Solve Full: solved 120/120, flip fix 2/120
+  switched, rigid refit 120 frames, filtered 120/120. Frame 4904 shows
+  "FLIP FIXED — RIGID REFIT".
+
+## 2026-12-15 — GUI: one colour per variant, scenario buttons in two rows
+
+### Cause
+- Scenario results: the filtered roll line was drawn in the roll colour
+  (brown), not cyan as in the other panels.
+- The Computed line had a different colour in each panel: blue (2D),
+  purple (3D), green (body angle), brown (roll).
+- The 2D / 3D results connectors from GT to Computed were grey.
+- Row 1 mixed loading, the pipeline and Save All. Row 2 held only the frame
+  navigation.
+
+### Method
+- `GUI/viewer.py` has one colour per variant, used by every plot:
+  - Noisy_GT orange (`SCN_NOISY`)
+  - Computed blue (`SCN_COMPUTED`)
+  - Filtered dashed cyan (`SCN_FILTERED`)
+  - GT dark grey (`SCN_GT`)
+- `SCN_3D`, `SCN_BODYANG` and `SCN_ROLL` are removed.
+- `_plot_filtered_series` no longer takes a colour.
+- Scenario results:
+  - every panel's legend reads "Computed → GT" / "Filtered → GT";
+  - the y-axis label names the quantity.
+- The 2D and 3D results connectors use the Computed / Filtered colours.
+- The scenario buttons are in two rows, with a wider gap between groups:
+  1. Load Scenario | `<<` Prev Next `>>` Play
+  2. Solve All, Fix Flip, Rigid Refit, Filter All | Save All
+- The Fix Flip banner suffix is now " (fin fit)", so the banner fits with
+  "RIGID REFIT".
+
+### Results
+- New test `test_scenario_plots_share_the_variant_colours`.
+- Updated tests:
+  - `test_viewer_scenario_rows_order_and_labels`
+  - `test_scenario_results_curves_follow_grid`
+
+## 2026-12-15 — Fix Flip: free-span fin fit for collapsed-span frames
+
+### Cause
+- TEST4 frame 4904 (1-based) of the 3.375 px / 3° run still showed the tail
+  fin pointing down after Fix Flip (frame 4901 too).
+- The wings point almost along the line of sight (knife-edge). The solve
+  collapsed the 20 m span to 3.5 m: accepted, with L2_UNOBSERVABLE /
+  ROLL_UNOBSERVABLE soft reasons, and 85–100° off.
+- At that held size the four keypoints allow one pose: the mirror seed
+  converges back to it. Fix Flip had no branch to switch to and only
+  reported a `fin_conflict`; Rigid Refit fixed the frame later.
+
+### Method
+- New fallback in `flip_fix.fix_frame` (`FLIP_PARAMS["fin_fit"]`, on by
+  default). It runs when every held-size branch's fin points against the
+  observed fin and the solver flagged the span as unmeasured
+  (`usable.L2` False, `span_unmeasured`).
+- `fin_fit` refits that frame alone:
+  - free variables: the rotation, the bearing and L2 (log-bounded by
+    L2_min/max, plausible_L_min/max and ratio_max);
+  - held: L1 and alpha;
+  - an extra residual: the fin angle, weighted like a keypoint of the fin's
+    length;
+  - 8 roll seeds about the body axis; the lowest chi2 wins.
+- It is taken (branch `"fin_fit"`) when its fin agrees (cos > 0, beating
+  the best branch by `fin_min_cos_gap`) and its chi2 passes the frame's
+  threshold. The frame keeps the solver's Rejection, with no un-rejection.
+- A frame whose span was measured never gets a fin fit: a fin against a
+  well-observed pose is more likely mislabelled. Those frames are still
+  reported in `fin_conflict_idx`.
+- Outputs:
+  - `Flip_fix` gains `fin_fit` (L2, chi2, dof, threshold, fin_cos, used) and
+    `chi2_fin_fit`;
+  - the summary gains `n_fin_fit` / `fin_fit_idx`; Save All gains
+    `flip_fix.fin_fit_ids`;
+  - the GUI status and the banner name fin-fit frames.
+
+### Results (TEST4 replay of the reported run, 7121 frames)
+
+| | `fin_fit` off | `fin_fit` on |
+|---|---|---|
+| Fix Flip fin conflicts | 4901, 4904 | none (fin fit) |
+| Frames 4901 / 4904 after Fix Flip | 84.5 / 99.9° | 31.1 / 31.4° (L2 ≈ 5.0 m) |
+| Accepted frames > 90° after Fix Flip | 1 | 0 |
+| Frames 4901 / 4904 after Rigid Refit | 1.3 / 2.0° (fin switch) | 1.3 / 2.0° (local refit) |
+| Filtered rotation error p50 / p99 / max | 1.12 / 2.87 / 4.5° | identical |
+
+- Fix Flip's own result for these frames now has the fin pointing the
+  observed way. The correct roll still needs the rigid span (Rigid Refit):
+  the image fin fixes the sign of the up-vector, not the roll angle.
+
+## 2026-12-15 — No future frames: per-frame Fix Flip, causal filter
+
+Rule: no stage may use a future frame, and Fix Flip may use only the frame
+itself.
+
+### What was not causal
+- Fix Flip:
+  - its branch fits held one geometry, the median over the whole scenario;
+  - its temporal fallback (a Viterbi over the chain) used past and future
+    frames;
+  - rejected frames were decided against their accepted neighbours on both
+    sides.
+- `trajectory_filter.frame_times`: one bad timestamp anywhere switched the
+  whole scenario to the dt grid.
+- `trajectory_filter._tracks_wing_center`: a majority vote over all frames'
+  `Range_reference`.
+- The filter's geometry "never observable" fallbacks, chosen by looking at
+  the whole scenario.
+
+### Method
+- **Fix Flip is strictly per frame** (`flip_fix.fix_frame`):
+  - the branch fits hold the frame's own solved size (`frame_geometry`);
+  - decision order: the frame's fin; else, for a nose against V, the
+    velocity (head/tail turn); else **undecided**, meaning the solve is kept
+    and no block is written (`undecided_idx`);
+  - removed: `scenario_geometry`, `select_branches`, the Viterbi, the
+    passengers, and the `times` argument;
+  - a frame's result never depends on any other frame (tested).
+- Un-rejection by Fix Flip is limited to `FIX_FLIP_CURABLE`
+  (BODY_AXIS_FLIPPED, FIT_INCONSISTENT). With an unchanged size it cannot
+  cure the size reasons (BOUND_ACTIVE, L2_RANGE_NOT_MET, NONPHYSICAL). Rigid
+  Refit, which brings the causal size, still cures those (`FLIP_CURABLE`).
+- **Rigid Refit picks the branch by the fin**:
+  - When a frame has a usable fin, the rigid fit's mirror (and head/tail
+    turn) is fitted as well, and the fin chooses (`refit_frame`).
+  - Why it is needed: a knife-edge frame solved with a collapsed span (~3 m)
+    has no distinct mirror at its own size. Fix Flip can only report it in
+    `fin_conflict_idx`. With the rigid span, the mirror exists.
+  - New outputs: `Rigid_refit.branch` / `fin_cos`; summary
+    `fin_switched_idx`; Save All `fin_switched_ids`; and a status note.
+  - It still uses only past sizes and the frame's own fin.
+- **Causal filter**:
+  - `frame_times`: each frame uses its own stamp when it is later than the
+    previous frame's time; otherwise it steps by dt.
+  - The tracked point is the first frame's `Range_reference`.
+  - Missing geometry under a non-ignore policy is filled from the estimate
+    over all frames measured so far.
+- GUI:
+  - Fix Flip status: "flip fix (per frame): … decided by the fin, V by the
+    velocity, U undecided".
+  - The Save All `flip_fix` block drops `geometry` and `frame_times_s`; each
+    frame keeps its own `geometry`.
+
+### Results
+- TEST4, 3.375 px / 3° run (`outputs/TEST4_scenario_test_filter.json`), Fix
+  Flip → Rigid Refit (all history) → Filter All:
+  - Fix Flip: all 7121 frames decided by the fin; 52 switched (19 of them
+    rejected); 3 un-rejected; fin conflicts at frames 4901 and 4904.
+  - Rigid Refit: the fin switches those 2 frames; 110/110 rejected frames
+    accepted.
+  - Filtered rotation error p50 / p99 / max: 1.09 / 2.88 / 4.5°, no frame
+    above 10°. Frames 3078 / 4902 / 6721: 0.6 / 0.3 / 0.9°. This is the same
+    as the earlier, partly non-causal pipeline.
+  - Without the refit's fin choice, frames 4901 and 4904 refit inverted, and
+    the filtered max is 85°.
+- TEST4, 2D noise only, 0.75 / 1.5 / 4 px: inverted accepted+rejected frames
+  go from 6+2 / 9+3 / 23+14 after the solve to 0 after Fix Flip.
+
+## 2026-12-15 — Rigid Refit: fixed-size pose refit (`rigid_refit.py`)
+
+### Cause
+- On TEST4 (3.375 px 2D, 3° velocity noise, seed 0), frames 3078, 4902 and
+  6721 (1-based) filter 20–34° off. They are **not** flips: their fin agrees.
+- They are knife-edge views (view angle 83–90°, wing ≈ 80 px), where the free
+  solve trades span for roll (`L2_UNOBSERVABLE`). The solver returns
+  L2 = 6.0 / 3.6 / 5.5 m (true 20 m) with roll errors of 26 / 79 / 51°, and
+  the frame is still **accepted**.
+- The filter takes that rotation as a measurement (std 15° under
+  `ROLL_UNOBSERVABLE`; no outlier gate), and the constant-acceleration model
+  carries the error over about 10 frames. The filtered keypoints use the
+  constant 20 m span, so the wrong roll reprojects 40–60 px off. The solver's
+  short wing had hidden this.
+
+### Method
+- Rigid Refit is a separate step: Solve All → Fix Flip → **Rigid Refit** →
+  Filter All. It has its own "Rigid Refit" button, left of Filter All.
+- Geometry is **causal** (`rigid_refit.causal_geometry`). For each of L1, L2
+  and alpha, frame i uses the median of the solver's own values over the
+  solver-accepted frames among the last N frames up to i.
+  - N is `refit_history_frames` in Set Filter Params; 0 (the default) means
+    all frames so far.
+  - Only values flagged usable count, and only once the window holds at
+    least `REFIT_PARAMS["min_usable"]` (10, capped at N) of them.
+  - Otherwise the last such estimate is held. Before there is one, the median
+    of all the window's values (usable or not) is used.
+  - So a lone usable outlier cannot override a median of many. On TEST4 the
+    first usable span (24.0 m) appears at frame 487, after 486 frames with
+    no usable span.
+  - Frames before any accepted frame are left unchanged (`n_no_geometry`).
+  - Final TEST4 estimate: 10.04 / 20.01 m / 0.101.
+- The refit uses no future frame. Fix Flip, which runs before it, is still
+  offline (its geometry and temporal fallback use the whole scenario).
+- Every frame with a solution, accepted and rejected, gets a pose-only fit
+  (`flip_fix.pose_fit`) seeded from its current pose. The fit becomes its
+  Computed 3D/2D/Results.
+- The previous pose is kept in `doc["Rigid_refit"]["prev_P"]`.
+- The fit is local, so a flipped pose stays flipped: run Fix Flip first.
+- A rejected frame is **accepted** when the refit cures it: every hard reason
+  is in `FLIP_CURABLE` and `flip_fix.unreject_check` passes. The cleared
+  reasons go to `rigid_refit_cleared`, and L1/L2/alpha become unusable.
+  Controlled by `REFIT_PARAMS["unreject"]`.
+- Accepted frames keep their Rejection unchanged (also making rotation usable
+  tested slightly worse).
+- Idempotent: each run first undoes the previous one. Fix Flip also undoes it,
+  and a re-solve clears the block.
+- GUI:
+  - status: history window, frames refit, rejected / now accepted,
+    rotated >10°, final geometry;
+  - banner: "RIGID REFIT (was rejected: …)";
+  - results view: a "Cleared … (rigid refit)" line;
+  - Save All: a `rigid_refit` block (ids, params incl. `history_frames`,
+    `final_geometry`, per-frame data incl. each frame's `geometry`,
+    `pre_refit_coord_wrt_camera`).
+- CLI: `main_compare_filters.py --rigid-refit [--refit-history N]`.
+
+### Results (TEST4 replay of the saved run, after Fix Flip)
+
+| | before | after Rigid Refit |
+|---|---|---|
+| computed rotation error p99 / max (accepted) | 9.2 / 79.0° | 4.7 / 8.1° |
+| filtered rotation error p99 / max | 11.3 / 50.7° | 2.9 / 4.5° |
+| filtered frames > 20° | 23 | 0 |
+| frames 3078 / 4902 / 6721 filtered | 19.9 / 33.7 / 31.2° | 0.6 / 0.3 / 0.9° |
+| rejected frames | 94 | 0 (all `BOUND_ACTIVE`, some `L2_RANGE_NOT_MET`) |
+
+The "after" column is causal, N = 0. It is identical to an offline run that
+uses one scenario median for every frame.
+
+History window N (min_usable 10). Filtered rotation error; L2 = |estimated
+span − 20 m|:
+
+| N | L2 p99 / max | filtered p50 / p99 / max | 3078 / 4902 / 6721 |
+|---|---|---|---|
+| 0 (all) | 0.49 / 1.22 m | 1.09 / 2.88 / 4.5° | 0.6 / 0.3 / 0.9° |
+| 1000 | 0.49 / 1.22 m | 1.10 / 2.90 / 4.5° | 0.6 / 0.3 / 0.9° |
+| 300 | 0.81 / 1.46 m | 1.11 / 2.87 / 4.5° | 0.6 / 0.3 / 0.9° |
+| 100 | 0.81 / 1.66 m | 1.12 / 2.87 / 4.5° | 0.6 / 0.2 / 0.9° |
+| 30 | 1.02 / 1.85 m | 1.14 / 2.91 / 4.5° | 0.7 / 0.2 / 1.4° |
+| 10 | 1.49 / 3.17 m | 1.21 / 2.97 / 4.5° | 0.7 / 0.5 / 1.2° |
+| 0 with min_usable 1 | 0.56 / 4.02 m | 1.09 / 2.93 / 7.4° | 0.6 / 0.3 / 0.9° |
+
+- Tried and rejected as alternatives: a χ² innovation gate in the Kalman
+  filter (0.999 never triggers; 0.99 fixes only 4902) and roll-only noise
+  inflation (no gain).
+- Runtime: about 9 s for 7121 frames.
+- Tests: `unitests/test_rigid_refit.py`.
+
+## 2026-12-15 — FixFlip: multi-frame flip correction (`flip_fix.py`)
+
+### Cause
+- On TEST4 the "weird" filtered frames come from 17 accepted frames that are
+  solved on the **inverted branch**, with a rotation error of 145–171°. All of
+  them are knife-edge views flagged `ROLL_UNOBSERVABLE`.
+- At these views the inverted branch fits the noisy keypoints *better* than the
+  GT pose. No per-frame rule on the 4 keypoints alone can choose correctly,
+  including the old upright mirror. The observed fin can (see below).
+
+### Method
+- FixFlip is a separate, offline step that runs after Solve All and before
+  Filter All.
+- Fixed scenario geometry: the medians of L1, L2 and alpha over the usable
+  frames.
+- Per frame, two pose-only fits with that geometry:
+  - "keep" is seeded from the solved rotation.
+  - "alt" is seeded from its rigid upright mirror. It is kept only if it lands
+    more than 30° from both the solved and the keep rotation.
+- A Viterbi pass over time selects the branch. Its cost is the data χ² plus the
+  squared angular step divided by (σ_rot² + (rate·dt)²), with
+  `FLIP_PARAMS = {sigma_rot_deg: 10, max_rate_deg_s: 30, min_branch_sep_deg: 30}`.
+  There is no upright prior, so genuinely inverted flight stays inverted.
+- Hard-rejected frames that have a solution are corrected as **passengers**
+  (added after the 0.75 px TEST4 run below):
+  - each run of rejected frames between two accepted frames gets its own
+    small Viterbi pass, anchored on the neighbours' chosen attitudes, so a
+    rejected (possibly garbage) frame never changes an accepted decision;
+  - they keep their Rejection verdict, so Filter All still ignores them.
+- A third seed, **head_tail** (180° about the wing axis), is added when the
+  solved body axis points against the velocity. These are the
+  `BODY_AXIS_FLIPPED` nose-/tail-on frames that the roll mirror cannot reach.
+- Switched frames get the chosen pose through `main.store_computed`, which
+  rewrites Computed 3D/2D and Results. The original solution is kept in
+  `doc["Flip_fix"]`, a block of `switched`, `branch`
+  (solved/mirror/head_tail), `rejected`, `chi2_solved`, `chi2_mirror`,
+  `chi2_head_tail`, `geometry` and `solved_P`.
+- Re-running is idempotent. A frame that is no longer switched is restored.
+  Re-solving a frame resets `Flip_fix` to `None`.
+
+### TEST4 evidence (user's filter settings)
+- 17 of 7074 frames switched; frames with >90° rotation error went from 17 to 0.
+- Filtered results:
+
+  | Metric | Before | After |
+  |---|---|---|
+  | 3D mean | 0.196 m | 0.149 m |
+  | 3D max | 9.17 m | 4.92 m |
+  | Rotation p99 | 31.5° | 7.6° |
+  | Rotation max | 131° | 58.3° |
+  | Frames with rotation >20° | 91 | 34 |
+
+- Runtime is about 15 s, against 31 s for Solve All.
+- With passengers on the same run: the 17 accepted switches are unchanged,
+  and 10 rejected frames are switched as well (7 mirror, 3 head_tail). No
+  frame is left above 90°; the rejected frames' max error is 8.4°.
+
+### TEST4, 0.75 px 2D noise only (`outputs/TEST4_scenario_test_fix_flip.json`)
+- The GUI shows frames **1-based**: "frame 3086" is index 3085 in the JSON.
+- Index 3085 is hard-rejected (BOUND_ACTIVE, L2_RANGE_NOT_MET) and inverted
+  (166°). The first FixFlip skipped rejected frames, so it stayed flipped.
+- Now: the 8 accepted switches are unchanged, plus 1 rejected (3085, mirror).
+  No frame is left above 90°.
+
+### Reproducibility of Save All
+- The old output could not reproduce a run. It lacked the input folder, the
+  weight params, the frame times / filter params, the FixFlip params and the
+  code version.
+- New output keys:
+  - `scenario_source` {folder, prefix} and `software` {git_commit, dirty};
+  - `weight_params`, `filter_params` (always written) and `frame_times_s`;
+  - `computed_rejection` (the per-frame Rejection block);
+  - `flip_fix` gains `params`, `frame_times_s`, per-frame `frames` (switched,
+    branch, rejected, χ² values) and `solved_coord_wrt_camera` (the solver's
+    own solution of each switched frame, in the dataset frame).
+- Check: re-solving TEST4 from the JSON alone (noisy inputs, algorithm and
+  weight params, then FixFlip with the stored params and times) gives the
+  same switched ids, 0.0 deviation in `computed_coord_wrt_camera` and the
+  same rejections.
+
+### Per-frame decision from the observed fin (`tail_top`)
+- TEST4 also gives the fin tip, `tail_top`, in both the 2D and 3D files. The
+  fin is 47–112 px long and always above the tail.
+- The tail→tail_top image vector shows which way the aircraft's up-vector
+  points. A flipped branch (mirror or head_tail) reverses that direction, so
+  each frame can be decided **on its own, without neighbours**.
+- `fin_choice`:
+  - each branch's fin, cross(right−left, nose−tail) at the tail, is projected
+    to an image direction;
+  - the branch whose cosine to the observed fin is highest wins;
+  - the fin decides only if it is at least `fin_min_px` = 5 px long and the
+    winner beats the next branch by `fin_min_cos_gap` = 0.5. In TEST4 the
+    cosines are ≈ +1 vs −1.
+- It runs on **every** solved frame, accepted or rejected. Rejected frames
+  keep their Rejection verdict unless the flip was its only cause (see the
+  next section).
+- The temporal Viterbi is now only the fallback for frames without a usable
+  fin, with fin-decided frames held fixed in it.
+- With no accepted frame at all:
+  - the geometry comes from the rejected frames, and their fins still decide
+    them;
+  - frames without a fin keep their solve.
+- The fin is an observation, not an upright prior, so an aircraft seen flying
+  upside down stays upside down.
+- New `Flip_fix` fields: `decided_by` ("fin"/"temporal"), `fin_cos` ({branch:
+  cos}) and `fin_agrees`.
+- New `fix_flips` summary keys: `n_fin` and `fin_conflict_idx`.
+- Viewer changes:
+  - `scenario_doc` loads `Tail_top_2D`;
+  - 2D noise is applied to it, drawn after the 4 keypoints, so their noise is
+    unchanged;
+  - Save All writes it to `noisy_camera_view[i].tail_top`;
+  - the status shows "N/M decided by the fin" and any frames that still
+    contradict their fin.
+- The solvers do not use `tail_top`.
+- TEST4 results (2D noise only, seed 0; all 7121 frames decided by the fin):
+
+  | 2D noise | Switched (accepted + rejected) | Frames left >90° |
+  |---|---|---|
+  | 0.75 px | 8 + 1 | 0 |
+  | 1.5 px | 10 + 3 | 0 |
+  | 4 px | 23 + 15 | 0 |
+
+- Frame 3086 (index 3085) is fixed by its fin even when solved entirely
+  alone: 166° → 6°.
+- The remaining large errors are **not flips**: the fin agrees (cos ≈ 1).
+  - At 0.75 px the worst are 59° at index 2179 and 45°.
+  - These are roll-magnitude errors at knife-edge views (`ROLL_UNOBSERVABLE`).
+  - The fin's direction cannot fix them; its length could.
+
+### Un-rejecting frames whose rejection was the flip
+- A switched rejected frame is **accepted** when both of these hold:
+  - every hard reason is flip-related (`FLIP_CURABLE`): `BODY_AXIS_FLIPPED`,
+    `BOUND_ACTIVE`, `L2_RANGE_NOT_MET`, `NONPHYSICAL` or `FIT_INCONSISTENT`;
+  - the corrected pose passes `unreject_check`.
+- `unreject_check` re-runs the solver's checks on the corrected pose:
+  - `axis_dot` = R[:,1]·V > 0;
+  - χ² ≤ the solver's p-value threshold, with pose-only dof (2·visible + 2 − 5);
+  - the scenario geometry is inside the L1/L2 boxes, alpha_min/max,
+    ratio_max and the plausible-L range.
+- The new `Rejection` has:
+  - `reject` False and no hard reasons, keeping the soft reasons;
+  - `flip_fix_cleared` set to the original hard reasons;
+  - `usable` flags: position True, rotation True unless `ROLL_UNOBSERVABLE`,
+    and L1/L2/alpha False. Size still comes from the scenario geometry.
+- New `Flip_fix` fields:
+  - `unrejected`;
+  - `solved_rejection`, the solver's verdict;
+  - `unreject`, the check details.
+- Chain/passenger selection uses `solved_rejection`, so re-running Fix Flip
+  gives the same result. `FLIP_PARAMS["unreject"]` = False keeps the old
+  behaviour.
+- Frames that are no longer switched, re-solved or cleared get the solver's
+  verdict back.
+- New `fix_flips` summary keys: `n_unrejected` and `unrejected_idx`.
+- Viewer changes:
+  - the status adds "(K of them now accepted)";
+  - the banner reads "FLIP FIXED (was rejected: …)";
+  - the rejection panel shows a "Cleared … (flip fix)" line;
+  - Save All writes `flip_fix.unrejected_ids`, plus per-frame `unrejected`,
+    `solved_rejection` and `unreject`.
+- TEST4 results with the user's settings (rotation errors are after Fix
+  Flip; "Filtered p99" is with un-rejection, with un-rejection off in
+  brackets):
+
+  | 2D noise | Now accepted | Their rotation error | Filtered p99 |
+  |---|---|---|---|
+  | 0.75 px | 1/1 (frame 3086) | 0.2° | 1.2° (1.2°) |
+  | 4 px | 15/15 | 1.2–4.0° | 5.7° (6.2°) |
+
+  At 4 px, filtered frames with errors >20° drop from 7 to 4.
+
+### GUI / CLI / parameters
+- The scenario buttons are now a compact row with wrapped labels: Load
+  Scenario, Solve All, Save All, **Fix Flip**, Filter All.
+- Fix Flip:
+  - invalidates any previous filtering;
+  - reports switched accepted and rejected frames, how many were decided by
+    the fin, and the geometry;
+  - marks switched frames with a "FLIP FIXED" banner, including on rejected
+    frames;
+  - accepts rejected frames whose only problem was the flip.
+- Save All writes a `flip_fix` block (see Reproducibility above).
+- `fix_flip` is removed from the algorithm parameters, the GUI algo form and
+  `main_compare_algorithms`. Stale `fix_flip` keys in old prefs or docs are
+  ignored. `Rejection.upright_mirrored` no longer exists.
+- `main_compare_filters.py --fix-flip` runs the step before filtering.
+- Tests: `unitests/test_flip_fix.py`.
+
+## 2026-12-14 — Code/maths audit fixes
+
+### Joint solver: range reference point
+- The measured range refers to a specific point on the aircraft, but the joint
+  solver always pinned it to the body midpoint. New `range_reference` parameter
+  (`auto` / `body_center` / `wing_center`, `main.RANGE_REFERENCE_OPTIONS`) threads through
+  `ru.joint_solution`, `docs/joint_solver.py`, the GUI and
+  `main_compare_filters.py`. Matching the reference to how TEST4 measures range
+  (wing midpoint) cuts the joint GT error from 2.5 m to 0.004 m.
+
+### Orientation / Euler conventions
+- `compute_6dof` orthonormalises the frame with Gram-Schmidt and uses one
+  documented convention, `R = Rz(yaw) Rx(pitch) Ry(roll)`, via the new
+  `ru.rotation_from_ypr` / `ru.ypr_from_rotation`.
+
+### Trajectory filter overhaul (`trajectory_filter.py`)
+- Uses the real per-frame timestamps instead of a unit/assumed dt.
+- The Kalman state is initialised from data and not from zeros.
+- `unusable_policy` = `downweight` / `exclude` / `ignore` decides how
+  frames flagged unusable are handled.
+- Orientation is filtered on SO(3), so it no longer breaks at the
+  Euler/gimbal singularity.
+- The filter tracks the range-reference point.
+- The default position noise model is `isotropic`.
+- The GUI filter dialog exposes the new options.
+- TEST4 filtered 3D mean error went from 0.85 m to 0.246 m.
+
+### Rejection gates: alpha at its bound is soft
+- `BOUND_ACTIVE` (hard reject) now fires only for size/ratio bounds.
+- The new soft reason `ALPHA_AT_BOUND` marks only L1/alpha unusable. Rotation,
+  position and L2 stay usable.
+- `docs/rejection_parameters.md` and the verdict list in the analysis doc are
+  updated.
+
+### Fix flip: rigid upright mirror (superseded 2026-12-15 by FixFlip)
+- The old `enforce_upright` deformed the cross. The wing midpoint moved off
+  the body line by up to 4 m and the wing tilted up to 87° off perpendicular.
+- The new `ru.upright_mirror` applies a rigid roll mirror of the wing about the
+  body axis. `ru.enforce_upright(..., max_shift=)` accepts it only when the
+  result is upright and both tip projections move at most `3·σ_px`, i.e. only
+  when the image really is ambiguous (e.g. knife-edge views).
+- The joint solver reported `Rejection.upright_mirrored`.
+- *Superseded:* the per-frame `fix_flip` parameter and `upright_mirrored` flag
+  were removed. Flip correction is now the multi-frame FixFlip step. The
+  helpers `ru.upright_mirror`, `ru.is_upright` and `ru.enforce_upright`
+  remain as utilities.
+
+### Velocity correction: perspective-exact fusion
+- `ru.correct_velocity_with_2d(V, uv_tail, uv_nose, sigma_uv, sigma_v)` now
+  works in the perspective interpretation plane of the tail/nose rays. It keeps
+  the depth tilt and fuses the image-plane azimuth by inverse variance; it no
+  longer replaces it outright.
+- At 3 px / 3° the mean direction error is 2.14°, against 2.37° raw and 2.40°
+  for replacement. See `docs/plan_corrected_velocity.md`.
+
+### Documentation / hygiene
+- Corrected the sign of `h` in `body_solution2` to match the paper.
+- Fixed the docstrings of `main`, `aircraft_frame` and
+  `keypoints_from_rotation`.
+- Labelled `compute_weights` as a simulation oracle.
+- Put a `__main__` guard on the root `joint_solution.py` demo.
+
+### Known, not fixed
+- `cond(J)` is not column-scaled, and the `σ_α` √2 factor is approximate.
+- "joint constrained" uses only `fx`.
+- `main_compare_filters` synthetic data uses α=0.5.
+- There is no multi-frame joint solve and no temporal handling of L/R swaps.
+- World-frame filtering needs per-frame camera attitude.
+
 ## 2026-11-18
 
 ### GUI: live corrected velocity, velocity arrows everywhere, mean 3D error

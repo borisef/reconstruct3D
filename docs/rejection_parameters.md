@@ -39,7 +39,7 @@ diagnostics. **`reject` is true iff at least one HARD reason fired.**
 |---|---|---|
 | `FIT_INCONSISTENT` | `2·cost > χ²(1 − p_value, dof)` | `p_value`, `sigma_px`, `sigma_V_deg`, `loss`, `f_scale` |
 | `ILL_CONDITIONED` | `cond(J) > cond_max` | `cond_max` |
-| `BOUND_ACTIVE` | a ratio / alpha / size bound is active | `ratio_max`, `alpha_min/max`, `L1_min/max`, `L2_min/max` |
+| `BOUND_ACTIVE` | a ratio / size bound is active (an alpha bound is the soft `ALPHA_AT_BOUND`) | `ratio_max`, `L1_min/max`, `L2_min/max` |
 | `NONPHYSICAL` | `L1` or `L2` outside `plausible_L`, **or** `alpha ∉ [−0.01, 1.01]` | `plausible_L_min/max` (L1,L2 only; the alpha part is hardcoded) |
 | `L2_RANGE_NOT_MET` | an `L2_range` was requested but not achieved | `L2_min`, `L2_max` (blank = off) |
 | `UNDERDETERMINED` | `dof < 0` (fewer usable keypoints than unknowns) | — (structural) |
@@ -47,7 +47,9 @@ diagnostics. **`reject` is true iff at least one HARD reason fired.**
 | `SOLVER_FAILED` | no convergence / non-finite result | — (structural) |
 
 SOFT reasons (never reject): `L1_UNOBSERVABLE`, `L2_UNOBSERVABLE`,
-`ROLL_UNOBSERVABLE`, `ALPHA_UNOBSERVABLE`, `NO_REDUNDANCY`.
+`ROLL_UNOBSERVABLE`, `ALPHA_UNOBSERVABLE`, `ALPHA_AT_BOUND` (alpha clamped at
+`alpha_min/max`: alpha and L1 are flagged not usable, the rest is kept),
+`NO_REDUNDANCY`.
 
 ---
 
@@ -66,7 +68,7 @@ Direction = how to move the value to reject **less**.
 | **`ratio_max`** | `BOUND_ACTIVE` (ratio) | **bigger**, or blank = off | Bound is `1/k ≤ L1/L2 ≤ k`. Too tight clamps real shapes. Blank disables it entirely. |
 | **`L1_min/max`, `L2_min/max`** | `BOUND_ACTIVE` (size), `L2_RANGE_NOT_MET` | **wider**, or blank = off | Absolute size boxes. Blank (default) = no size bound, so they cannot reject. |
 | **`plausible_L_min/max`** | `NONPHYSICAL` (L1, L2) | **wider** | Sanity range for L1, L2. A solution outside it rejects. |
-| **`alpha_min/max`** | `BOUND_ACTIVE` (alpha) | see §5 caveat | `[0, 1]` is already the physical maximum; widening only swaps the reason to `NONPHYSICAL`. |
+| **`alpha_min/max`** | `ALPHA_AT_BOUND` (soft) | see §5 caveat | `[0, 1]` is already the physical maximum; widening only swaps the reason to `NONPHYSICAL`. |
 
 ---
 
@@ -102,9 +104,9 @@ Three checks are **not parameter-controlled**:
 
 1. **`alpha` physicality is hardcoded** as `−0.01 ≤ alpha ≤ 1.01`. On near nose-on
    views `alpha` is unobservable and drifts to a limit. Keep `alpha = [0, 1]` and
-   it clamps → `BOUND_ACTIVE`; widen `alpha` to avoid that and it drifts past
-   `1.01` → `NONPHYSICAL`. **The frame rejects either way — widening `alpha`
-   only moves the reject between two reason codes.**
+   it clamps → soft `ALPHA_AT_BOUND` (frame kept, alpha and L1 flagged not
+   usable); widen `alpha` to avoid that and it drifts past `1.01` →
+   `NONPHYSICAL` (rejected). **Keep `alpha = [0, 1]`.**
 2. **`BODY_AXIS_FLIPPED`** — fitted nose points opposite the velocity (swapped
    tail/nose labels, or the solver settled on the wrong branch). A correctness
    check with no threshold.
@@ -156,3 +158,11 @@ not. The reject verdict is about *fit trustworthiness* (consistency + bounds),
 not absolute error magnitude. Use the scenario-results overlay (rejected frames
 shaded red across the three error plots) to judge peak-vs-reject correlation
 visually.
+
+> **Update.** The figures above predate two fixes: the TEST4 range is now
+> anchored to the wing midpoint it is measured to (`range_reference`; the ~7 m
+> error was mostly that mismatch — on exact inputs it drops from 2.5 m to
+> millimetres), and an alpha clamped at `alpha_min/max` is now the soft
+> `ALPHA_AT_BOUND` instead of `BOUND_ACTIVE` (those frames keep an accurate
+> rotation and range point; only alpha / L1 are flagged), so the `BOUND_ACTIVE`
+> counts above now apply to size / ratio bounds only.

@@ -334,3 +334,15 @@ def test_keypoint_errors_3d_mean_grows_with_noise():
     doc = _doc()
     solve_document(doc)   # from Noisy_GT
     assert keypoint_errors_3d(doc)["mean"] > 0.0
+
+
+def test_solve_leaves_flip_to_the_fixflip_step():
+    # The up/down flip is no longer resolved per frame (no fix_flip parameter,
+    # no upright_mirrored flag): it is the separate (per-frame) FixFlip step.
+    d = _doc()
+    d["Flip_fix"] = {"switched": True}          # stale result of an earlier fix
+    solve_document(d, params={**GT_PARAMS, "head_tail_solution": "joint constrained",
+                              "fix_flip": True})   # stale key: ignored
+    assert d["Flip_fix"] is None
+    assert "upright_mirrored" not in d["Rejection"]
+    assert "fix_flip" not in d["Algorithm_parameters"]
