@@ -256,3 +256,60 @@ def test_scheme_views_render_after_each_noise_target(viewer):
         for target in ["2D", "Velocity", "Range"]:
             viewer._on_noise_target(target)
             viewer._on_noise(up=True)   # must not raise
+
+
+# ── 2D gross-outlier injection (Outliers prob dropdown) ───────────────────────
+
+from viewer import KEYPOINTS, ELEMENT_2D, OUTLIER_PROB_OPTIONS, OUTLIER_SIGMA_RANGE
+
+
+def _gt2d(v, el):
+    g = v.doc["Coordinates_2D"][ELEMENT_2D[el]]["GT"]
+    return np.array([g["u"], g["v"]])
+
+
+def _noisy2d(v, el):
+    n = v.doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"]
+    return np.array([n["u"], n["v"]])
+
+
+def test_outlier_prob_default_zero(viewer):
+    assert viewer.outlier_prob == 0.0
+    assert 0.0 in OUTLIER_PROB_OPTIONS
+
+
+def test_outlier_prob_zero_leaves_gaussian_noise_untouched(viewer):
+    s = viewer.noise_sigma["2D"]
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
+    base = {el: _noisy2d(viewer, el) for el in KEYPOINTS}
+    viewer.outlier_prob = 0.0
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)   # outliers off
+    for el in KEYPOINTS:
+        assert np.allclose(_noisy2d(viewer, el), base[el])
+
+
+def test_forced_outliers_displace_10_to_20_sigma(viewer):
+    s = viewer.noise_sigma["2D"]
+    viewer.outlier_prob = 1.0                                # every keypoint
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
+    lo, hi = OUTLIER_SIGMA_RANGE
+    for el in KEYPOINTS:
+        d = np.linalg.norm(_noisy2d(viewer, el) - _gt2d(viewer, el)) / s
+        assert lo <= d <= hi, (el, d)
+
+
+def test_outlier_injection_is_deterministic(viewer):
+    s = viewer.noise_sigma["2D"]
+    viewer.outlier_prob = 0.25
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=3)
+    a = {el: _noisy2d(viewer, el) for el in KEYPOINTS}
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=3)
+    for el in KEYPOINTS:
+        assert np.allclose(_noisy2d(viewer, el), a[el])
+
+
+def test_on_outlier_prob_sets_rate_and_resamples(viewer):
+    viewer._on_outlier_prob("0.05")
+    assert viewer.outlier_prob == 0.05
+    viewer._on_outlier_prob("0")
+    assert viewer.outlier_prob == 0.0

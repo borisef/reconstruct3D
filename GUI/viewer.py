@@ -266,6 +266,15 @@ NOISE_PARAMS = {
     "Velocity": {"default": 2.0,  "min": 0.5,   "max": 45.0,  "unit": "°"},
     "Range":    {"default": 0.0,  "min": 1.0,   "max": 500.0, "unit": " m"},
 }
+# Gross-outlier injection in the 2D Noisy_GT. With OUTLIER_PROB per keypoint, that
+# keypoint is displaced U(OUTLIER_SIGMA_RANGE) * sigma_2D from GT in a random
+# direction -- a true outlier, not Gaussian noise -- to exercise the solver's
+# outlier handling (see joint_solver OUTLIER_MODES). "0" (default) injects none.
+# Drawn from a dedicated RNG stream, so the Gaussian keypoint noise is byte-for-byte
+# unchanged when the probability is 0.
+OUTLIER_PROB_OPTIONS = [0.25, 0.1, 0.05, 0.025, 0.01, 0.001, 0.0]
+OUTLIER_PROB_LABELS = ["0.25", "0.1", "0.05", "0.025", "0.01", "0.001", "0"]
+OUTLIER_SIGMA_RANGE = (10.0, 20.0)
 EDIT_HELP = ("mouse:  L-drag rotate   M-drag pan   scroll zoom   (camera)\n"
              "move GT:  ←→ X (wings)   ↑↓ Z (up/down)   "
              "+/- Y (fwd/back)\n"
@@ -685,6 +694,7 @@ class AircraftViewer:
         self._edit_anchor = None   # frozen virtual-scene anchor (edit view)
         self.noise_target = "2D"   # radio: which Noisy_GT block to re-sample
         self.noise_sigma = {t: p["default"] for t, p in NOISE_PARAMS.items()}
+        self.outlier_prob = 0.0    # per-keypoint gross-outlier rate in 2D Noisy_GT
         # Noise is reproducible: each sample's RNG is seeded from
         # (base, frame, target, sigma), so the same noise level on the same
         # frame/component always yields the same Noisy_GT (across presses and
@@ -1070,18 +1080,28 @@ class AircraftViewer:
         self._btn_save = Button(ax_save, "Save JSON")
         self._btn_save.on_clicked(self._on_save)
 
-        # Noise Up/Down stacked (Up above Down) to the left of the target radio.
-        ax_nu = self.fig.add_axes([0.015, 0.350, 0.072, 0.042])
-        self._btn_noise_up = Button(ax_nu, "Noise Up")
+        # Noise controls. "Noise level" labels the small Up/Down pair; the
+        # Outliers-prob dropdown sits directly under them; the target radio is to
+        # the right.
+        self.fig.text(0.015, 0.442, "Noise level", fontsize=8, fontweight="bold")
+        ax_nu = self.fig.add_axes([0.015, 0.400, 0.055, 0.038])
+        self._btn_noise_up = Button(ax_nu, "Up")
         self._btn_noise_up.on_clicked(lambda _e: self._on_noise(up=True))
-        ax_nd = self.fig.add_axes([0.015, 0.303, 0.072, 0.042])
-        self._btn_noise_down = Button(ax_nd, "Noise Down")
+        ax_nd = self.fig.add_axes([0.015, 0.358, 0.055, 0.038])
+        self._btn_noise_down = Button(ax_nd, "Down")
         self._btn_noise_down.on_clicked(lambda _e: self._on_noise(up=False))
 
-        # Noise target: which Noisy_GT block the Noise Up/Down buttons act on.
-        self.fig.text(0.097, 0.400, "Noise target", fontsize=8,
-                      fontweight="bold")
-        ax_nt = self.fig.add_axes([0.097, 0.297, 0.050, 0.100])
+        # Outliers prob: dropdown UNDER the noise-level buttons. Per-keypoint rate
+        # at which a 2D keypoint is made a gross outlier (OUTLIER_PROB_OPTIONS /
+        # _sample_noisy_doc). A real Tk combobox (the app's backend); skipped under
+        # a headless/Agg backend, where the value stays at its default 0.
+        self.fig.text(0.015, 0.343, "Outliers prob", fontsize=8, fontweight="bold")
+        self._outlier_combo_rect = (0.015, 0.305, 0.075, 0.030)
+        self._build_outlier_combobox()
+
+        # Noise target: which Noisy_GT block the Up/Down buttons act on.
+        self.fig.text(0.090, 0.442, "Target", fontsize=8, fontweight="bold")
+        ax_nt = self.fig.add_axes([0.090, 0.347, 0.050, 0.093])
         ax_nt.set_facecolor("#f2f2f2")
         self._noise_radio = RadioButtons(ax_nt, list(NOISE_PARAMS),
                                          active=0)
@@ -1650,7 +1670,8 @@ class AircraftViewer:
                 "seed": self._noise_seed,
                 "sigma_2D_px": self.noise_sigma["2D"],
                 "sigma_velocity_deg": self.noise_sigma["Velocity"],
-                "sigma_range_m": self.noise_sigma["Range"]},
+                "sigma_range_m": self.noise_sigma["Range"],
+                "outlier_prob": self.outlier_prob},
             "noisy_camera_view": noisy_camera_view,
             "noisy_metadata": noisy_metadata,
             "computed_coord_wrt_camera": computed_coord,
@@ -2592,6 +2613,51 @@ class AircraftViewer:
             + f"  [noise {label} σ={self.noise_sigma[label]:.3g}{p['unit']}]")
         self.fig.canvas.draw_idle()
 
+    def _build_outlier_combobox(self):
+        """Place the Outliers-prob dropdown on the canvas, under the noise buttons.
+
+        Uses a real ttk.Combobox (the app's Tk backend). Positioned from the figure
+        rectangle in ``self._outlier_combo_rect`` (the Tk canvas fills the figure,
+        so figure fractions map to place() with the y axis flipped). Under a
+        headless/Agg backend there is no Tk widget, so this is a no-op and the
+        probability stays at its default 0.
+        """
+        self._outlier_combo = None
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            canvas_w = self.fig.canvas.get_tk_widget()
+        except Exception:
+            return
+        x, y, w, h = self._outlier_combo_rect
+        var = tk.StringVar(canvas_w, value=OUTLIER_PROB_LABELS[
+            OUTLIER_PROB_OPTIONS.index(self.outlier_prob)])
+        combo = ttk.Combobox(canvas_w, textvariable=var, state="readonly",
+                             values=OUTLIER_PROB_LABELS)
+        combo.place(in_=canvas_w, relx=x, rely=1.0 - (y + h),
+                    relwidth=w, relheight=h)
+        combo.bind("<<ComboboxSelected>>",
+                   lambda _e: self._on_outlier_prob(var.get()))
+        self._outlier_combo = combo
+        self._outlier_var = var
+
+    def _on_outlier_prob(self, label):
+        """Outliers-prob dropdown: set the per-keypoint 2D outlier rate and re-sample
+        the 2D Noisy_GT (outliers live only in the keypoints). Scenario-wide, like
+        the noise level."""
+        self.outlier_prob = OUTLIER_PROB_OPTIONS[OUTLIER_PROB_LABELS.index(label)]
+        s = self.noise_sigma["2D"]
+        docs = self._scenario["docs"] if self._scenario else [self.doc]
+        for i, d in enumerate(docs):
+            self._sample_noisy_doc(d, "2D", s, frame=i)
+        self._set_save_all_enabled(False)      # re-sampled inputs invalidate solves
+        scope = " (all frames)" if self._scenario else ""
+        self._status.set_text(
+            self._status_text() + f"  [outliers p={label}{scope}]")
+        self._grid.draw()
+        self.render()
+        self.fig.canvas.draw_idle()
+
     def _noise_rng(self, target, s, frame):
         """Deterministic RNG for one (frame, target, sigma) noise sample.
 
@@ -2599,9 +2665,12 @@ class AircraftViewer:
         noise level on the same frame/component yields the same values every
         time (across Up/Down presses that return to the level, and across runs).
         Sigma is quantized to 1e-6 (levels differ by a factor 1.5, so this never
-        collides) to be robust to float round-trips.
+        collides) to be robust to float round-trips. ``target`` may be a real
+        NOISE_PARAMS key or a derived stream name (e.g. "2D-outlier"); the latter
+        gets its own index so it never collides with the Gaussian streams.
         """
-        target_idx = list(NOISE_PARAMS).index(target)
+        keys = list(NOISE_PARAMS)
+        target_idx = keys.index(target) if target in keys else 100 + len(target)
         ss = np.random.SeedSequence(
             [self._noise_seed, int(frame), target_idx, int(round(s * 1e6))])
         return np.random.default_rng(ss)
@@ -2628,6 +2697,22 @@ class AircraftViewer:
             if e is not None:
                 doc["Tail_top_2D"]["Noisy_GT"] = aio.vec2(
                     np.array([e["u"], e["v"]]) + rng.normal(0.0, s, size=2))
+            # Gross outliers: a SECOND, independent pass (own RNG stream) so the
+            # Gaussian noise above is identical whether or not outliers are on.
+            # With probability outlier_prob a keypoint is moved to GT +
+            # U(OUTLIER_SIGMA_RANGE)*s in a random direction -- a true outlier.
+            if self.outlier_prob > 0.0 and s > 0.0:
+                orng = self._noise_rng("2D-outlier", s, frame)
+                for el in KEYPOINTS:
+                    e = doc["Coordinates_2D"][ELEMENT_2D[el]]["GT"]
+                    if e is None:
+                        continue
+                    if orng.random() < self.outlier_prob:
+                        mag = orng.uniform(*OUTLIER_SIGMA_RANGE) * s
+                        ang = orng.uniform(0.0, 2 * np.pi)
+                        off = mag * np.array([np.cos(ang), np.sin(ang)])
+                        doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"] = \
+                            aio.vec2(np.array([e["u"], e["v"]]) + off)
         elif target == "Velocity":
             e = doc["Velocity_vector_3D"]["GT"]
             if e is not None:
