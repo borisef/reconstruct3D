@@ -2651,8 +2651,6 @@ class AircraftViewer:
         for i, d in enumerate(docs):
             self._sample_noisy_doc(d, "2D", s, frame=i)
         self._set_save_all_enabled(False)      # re-sampled inputs invalidate solves
-        if self.outlier_prob > 0.0:
-            self._auto_show_variant("Noisy_GT")   # so the red X is visible at once
         scope = " (all frames)" if self._scenario else ""
         self._status.set_text(
             self._status_text() + f"  [outliers p={label}{scope}]")
@@ -2931,13 +2929,10 @@ class AircraftViewer:
                         markerfacecolor=(color if style["filled"] else "none"),
                         markeredgewidth=1.6, zorder=3)
 
-        # Red X over injected gross-outlier keypoints (Outliers prob), on their
-        # Noisy_GT pixel -- shown immediately, no solve needed.
-        for el in self._injected_outliers_2d():
-            if self._is_visible(el, "2D", "Noisy_GT"):
-                p = self.point2d(el, "Noisy_GT")
-                if p is not None:
-                    self._draw_outlier_x(self.ax, p)
+        # Red X over the keypoint the SOLVER flagged as an outlier. This is a
+        # RESULT of the solve, so it is tied to the Computed variant: it shows only
+        # when that keypoint's Computed is visible and toggles with it.
+        self._draw_detected_outlier_2d(self.ax)
 
         self._draw_segment_arrow(["P1_tail", "P2_nose"], BODY_ARROW)
         self._draw_segment_arrow(["P3_left_wing", "P4_right_wing"], WING_ARROW)
@@ -2947,11 +2942,26 @@ class AircraftViewer:
         if self.show_legends:
             self._draw_legends()
 
-    def _injected_outliers_2d(self):
-        """Keypoint element names whose Noisy_GT was made a gross outlier (see the
-        Outliers-prob control / _sample_noisy_doc). Empty when none/off."""
-        names = set(self.doc.get("Outlier_2D") or [])
-        return [el for el in KEYPOINTS if ELEMENT_2D[el] in names]
+    def _detected_outlier_el(self):
+        """The keypoint the solver flagged this frame (Rejection.outlier_idx), or
+        None. A result of the solve, not the injected ground truth."""
+        rej = self.doc.get("Rejection")
+        oi = None if not rej else rej.get("outlier_idx")
+        if oi is None or not (0 <= oi < len(KEYPOINTS)):
+            return None
+        return KEYPOINTS[oi]
+
+    def _draw_detected_outlier_2d(self, ax, source="Noisy_GT"):
+        """Red X over the solver-flagged outlier keypoint, on its measured pixel.
+        Gated on the keypoint's Computed visibility so it toggles with Computed."""
+        el = self._detected_outlier_el()
+        if el is None or not self._is_visible(el, "2D", "Computed"):
+            return
+        p = self.point2d(el, source)
+        if p is None:
+            p = self.point2d(el, "GT")
+        if p is not None:
+            self._draw_outlier_x(ax, p)
 
     @staticmethod
     def _draw_outlier_x(ax, p):
@@ -3128,22 +3138,14 @@ class AircraftViewer:
                 ax.plot([ref[0], p[0]], [ref[1], p[1]], color=SCN_COMPUTED,
                         lw=0.8, linestyle=":", zorder=1)
 
-        # Red X over outlier keypoints on their measured pixel: the INJECTED gross
-        # outliers (Outliers prob), and the solver's best-guess outlier_idx (set by
-        # any outlier_mode but 'off' once a frame is inconsistent).
-        def _measured(el):
+        # Red X over the keypoint the SOLVER flagged as an outlier (Rejection
+        # .outlier_idx), on its measured pixel. This is the Computed result; the
+        # results view always shows Computed, so no extra visibility gate here.
+        el = self._detected_outlier_el()
+        if el is not None:
             q = self.point2d(el, src)
-            return q if q is not None else self.point2d(el, "GT")
-
-        for el in self._injected_outliers_2d():
-            q = _measured(el)
-            if q is not None:
-                self._draw_outlier_x(ax, q)
-
-        rej = self.doc.get("Rejection")
-        oidx = None if not rej else rej.get("outlier_idx")
-        if oidx is not None and 0 <= oidx < len(KEYPOINTS):
-            q = _measured(KEYPOINTS[oidx])
+            if q is None:
+                q = self.point2d(el, "GT")
             if q is not None:
                 self._draw_outlier_x(ax, q)
                 ax.annotate("outlier", xy=(q[0], q[1]),

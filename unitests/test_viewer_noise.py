@@ -260,7 +260,8 @@ def test_scheme_views_render_after_each_noise_target(viewer):
 
 # ── 2D gross-outlier injection (Outliers prob dropdown) ───────────────────────
 
-from viewer import KEYPOINTS, ELEMENT_2D, OUTLIER_PROB_OPTIONS, OUTLIER_SIGMA_RANGE
+from viewer import (KEYPOINTS, ELEMENT_2D, COLUMNS, OUTLIER_PROB_OPTIONS,
+                    OUTLIER_SIGMA_RANGE)
 
 
 def _gt2d(v, el):
@@ -320,25 +321,40 @@ def _red_x(ax):
             if l.get_marker() == "x" and l.get_markeredgecolor() == "#d62728"]
 
 
-def test_injected_outliers_marked_with_red_x_in_2d_view(viewer):
+def test_injected_outliers_not_marked_before_solve(viewer):
+    # The red X is an algorithm RESULT, not a mark of the injected inputs: merely
+    # injecting outliers (no solve) draws no X in the 2D view.
     s = viewer.noise_sigma["2D"]
-    viewer.outlier_prob = 1.0                  # all four keypoints
-    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
-    viewer._auto_show_variant("Noisy_GT")
-    viewer._on_view("2D")
-    assert len(_red_x(viewer.ax)) == len(viewer._injected_outliers_2d()) == 4
-
-
-def test_no_red_x_when_no_outliers(viewer):
-    s = viewer.noise_sigma["2D"]
-    viewer.outlier_prob = 0.0
+    viewer.outlier_prob = 1.0                  # all four keypoints injected
     viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
     viewer._auto_show_variant("Noisy_GT")
     viewer._on_view("2D")
     assert _red_x(viewer.ax) == []
 
 
-def test_on_outlier_prob_autoshows_noisy_gt(viewer):
-    # Turning the probability on reveals Noisy_GT so the marks are visible at once.
+def test_detected_outlier_marked_and_toggles_with_computed(viewer):
+    # The solver's flagged keypoint (Rejection.outlier_idx) is drawn only when that
+    # keypoint's Computed is visible, and disappears when Computed is hidden.
+    import main as algo
+    viewer.algo_params = dict(viewer.algo_params, input_noisy=True,
+                              head_tail_solution="joint constrained")
+    s = viewer.noise_sigma["2D"]
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
+    algo.solve_document(viewer.doc, params=viewer.algo_params)   # Computed + verdict
+    viewer.doc["Rejection"]["outlier_idx"] = 2                   # p3_left_wing
+    viewer._last_solve_source = "Noisy_GT"
+    viewer._auto_show_variant("Computed")
+    viewer._on_view("2D")
+    assert len(_red_x(viewer.ax)) == 1
+    # hide Computed for that keypoint -> the X goes away
+    c = next(i for i, (k, _k, _l) in enumerate(COLUMNS)
+             if k == KEYPOINTS[2] and _k == "2D")
+    viewer.visible[(c, "Computed")] = False
+    viewer._on_view("2D")
+    assert _red_x(viewer.ax) == []
+
+
+def test_on_outlier_prob_does_not_autoshow_noisy_gt(viewer):
+    # Injecting outliers must not reveal anything on its own (no pre-solve marks).
     viewer._on_outlier_prob("0.25")
-    assert any(viewer._is_visible(el, "2D", "Noisy_GT") for el in KEYPOINTS)
+    assert not any(viewer._is_visible(el, "2D", "Noisy_GT") for el in KEYPOINTS)
