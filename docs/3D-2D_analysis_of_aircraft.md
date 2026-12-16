@@ -67,6 +67,7 @@ cross ("+") with four keypoints (tail, nose, two wingtips).
   - [Fix Flip — resolving the roll per frame](#fix-flip--resolving-the-roll-per-frame)
   - [Rigid Refit — one geometry, pose re-solved](#rigid-refit--one-geometry-pose-re-solved)
   - [Trajectory Filter — causal smoothing of the track](#trajectory-filter--causal-smoothing-of-the-track)
+  - [Stabilizer Filter — a re-pointing (lock-delta) camera](#stabilizer-filter--a-re-pointing-lock-delta-camera)
   - [Causality and honesty](#causality-and-honesty)
 - [Appendix](#appendix)
 - [Reference implementation](#reference-implementation)
@@ -1010,6 +1011,67 @@ a post-process: it reads the accepted Computed poses and writes a separate
 Timestamps come from the scenario's trajectory file when present, else a uniform
 grid. Parameters live in `DEFAULT_FILTER_PARAMS`; `docs/filter_sensitivity_TEST4.md`
 records a parameter sweep.
+
+### Stabilizer Filter — a re-pointing (lock-delta) camera
+
+Everything above assumes the gimbal keeps the target roughly centred, so the
+aircraft stays near the optical axis frame after frame. A real tracking gimbal
+instead aims at the **lock point** — the target centre plus a per-frame offset
+$\vec{\delta}_i = (\delta_X, \delta_Y, \delta_Z)_i$ (servo/lock error). The offset
+may be random, a constant bias, or a slow drift; **we assume nothing about it.**
+
+This does **not** break the single-frame solve: Parts II–III never assume the
+target is centred — the bearing $(u_m, v_m)$ to the reference point is an
+*unknown* of the fit, so an off-axis aircraft is handled. What it breaks is the
+**Trajectory Filter**. The filter smooths in the camera frame, but the camera
+frame now *re-points every frame*, so a world-smooth track becomes jittery in
+camera coordinates and a world-constant bias becomes a camera-frame drift. A
+constant-acceleration / $SO(3)$ filter cannot smooth a reference frame that is
+itself moving, and — because $\vec{\delta}$ need not be zero-mean — it cannot be
+averaged out. It must be removed explicitly, using the one thing that records the
+re-pointing: the **gimbal pose**.
+
+**Stabilize, filter, un-stabilize.** With the per-frame gimbal pose
+(azimuth $a_i$, altitude $e_i$, roll $r_i$; `*_gimbal_pose.json`), build the
+rotation $M_i$ from the camera frame to a fixed world-oriented frame, filter
+there, and rotate the result back. The world frame is ENU (East $X$, North $Y$,
+Up $Z$) with the stationary camera at the horizontal origin; the gimbal's camera
+basis (before roll) is
+
+$$\hat f = \begin{pmatrix}\cos e\,\sin a\\ \cos e\,\cos a\\ \sin e\end{pmatrix}\!,\quad
+\hat r = \begin{pmatrix}\cos a\\ -\sin a\\ 0\end{pmatrix}\!,\quad
+\hat u = \begin{pmatrix}-\sin e\,\sin a\\ -\sin e\,\cos a\\ \cos e\end{pmatrix}\!,$$
+
+with roll $r$ rotating $\hat r,\hat u$ about the boresight $\hat f$. Stacking these
+as columns gives the ENU camera→world rotation; this document's pinhole frame is
+$Y$-down while the generator's camera basis is $Y$-up, so a $Y$-flip converts
+between them:
+
+$$M_i = \big[\,\hat r_i\ \ \hat u_i\ \ \hat f_i\,\big]\cdot \mathrm{diag}(1,-1,1).$$
+
+Both factors flip handedness, so $M_i$ is a proper rotation ($\det M_i = +1$). The
+filter then runs on the stabilized measurements — position $M_i\,\vec{t}_i$,
+orientation $M_i R_i$ (the LOS measurement-noise covariance rotates the same way)
+— and each filtered pose is mapped back with $M_i^{\mathsf T}$ before the
+keypoints are rebuilt and reprojected, so the `Filtered` block stays in the
+camera frame exactly as before. The camera is stationary, so only its orientation
+is undone; the constant camera position does not affect smoothing and is dropped
+(the stabilizer is orientation-only).
+
+**Controls and scope.** The stabilizer is an AlgoParams toggle,
+`use_stabilizer_filter` (default off → camera-frame filtering, unchanged). It
+needs a per-frame gimbal pose; with none present it is a no-op. The same per-frame
+$M_i$ is threaded through the real-time pipeline (`online_pipeline.py`), so
+**Solve Full** stabilizes identically to the batch **Filter All**.
+`reconstruction_utils.stabilizer_rotation` builds $M_i$;
+`trajectory_filter.filter_scenario` consumes it via `stabilize_rotations`.
+
+On `inputs/TEST4_with_delta` the convention reproduces the ground-truth world
+coordinates from the camera-frame ones to $\sim10^{-4}\,\text{m}$, and stabilized
+filtering cuts the filtered keypoint error from $1.04\,\text{m}$ to
+$0.66\,\text{m}$ ($-37\%$). On the delta-free `TEST4` the gimbal tracks the centre
+smoothly, so stabilizing and un-stabilizing is a near-identity round trip and the
+result is unchanged (sub-millimetre) — on or off.
 
 ### Causality and honesty
 

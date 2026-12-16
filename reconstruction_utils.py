@@ -524,6 +524,41 @@ def _normalize(vec):
     return np.asarray(vec, dtype=float) / np.linalg.norm(vec)
 
 
+def stabilizer_rotation(azimute_deg, altitude_deg, roll_deg=0.0):
+    """Rotation mapping this viewer's camera frame to a fixed world-oriented frame.
+
+    A gimbal that re-points every frame (e.g. to track an aircraft at
+    ``center + lock-delta``) makes the camera frame itself move, so a trajectory
+    that is smooth in the world is jittery in camera coordinates and the causal
+    filter cannot track it. Left-multiplying each frame's camera-frame
+    reconstruction by this matrix removes the gimbal motion, yielding a smooth
+    (world-oriented) track to filter; its transpose maps the filtered result back.
+
+    ``azimute`` (clockwise from North) and ``altitude`` (elevation) are the gimbal
+    pose; ``roll`` rotates about the boresight. The dataset's world frame is ENU
+    (X=East, Y=North, Z=Up) and its camera basis (matching the simulator that
+    generates the data) is
+
+        forward = [cos el sin az, cos el cos az, sin el]   (boresight / +Z)
+        right   = [cos az, -sin az, 0]                     (+X)
+        up      = [-sin el sin az, -sin el cos az, cos el]  (+Y), rolled about forward
+
+    That camera frame is Y-up; this viewer uses the standard Y-down pinhole
+    convention (see ``scenario_doc``'s y-flip), so the Y axis is negated to match.
+    The result is a proper rotation (world ENU is right-handed, as is the viewer's
+    Y-down camera frame). The constant camera position is irrelevant to smoothing
+    and is omitted, so this is orientation-only.
+    """
+    az, el, roll = np.radians(azimute_deg), np.radians(altitude_deg), np.radians(roll_deg)
+    forward = np.array([np.cos(el) * np.sin(az), np.cos(el) * np.cos(az), np.sin(el)])
+    right = np.array([np.cos(az), -np.sin(az), 0.0])
+    up = np.array([-np.sin(el) * np.sin(az), -np.sin(el) * np.cos(az), np.cos(el)])
+    right_r = np.cos(roll) * right + np.sin(roll) * up
+    up_r = -np.sin(roll) * right + np.cos(roll) * up
+    Rc2w = np.column_stack([right_r, up_r, forward])   # columns in ENU
+    return Rc2w @ np.diag([1.0, -1.0, 1.0])            # Y-up -> viewer's Y-down
+
+
 def rotation_from_ypr(yaw, pitch, roll):
     """Body rotation (columns [wing x, body y, up z]) from yaw/pitch/roll [rad].
 

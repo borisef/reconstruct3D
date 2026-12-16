@@ -390,8 +390,17 @@ def load_scenario(folder):
         stamp = {r.get("id"): r.get("time_stamp")
                  for r in aio.load_json(traj_path).get("trajectory", [])}
         times = [stamp.get(views[i].get("id", i)) for i in range(n)]
+    # Gimbal pose per frame (azimute/altitude/roll) -- optional; used by the
+    # stabilizer filter to undo a re-pointing (lock-delta) camera. Aligned by id.
+    gimbal = None
+    gimbal_path = _p("_gimbal_pose.json")
+    if os.path.exists(gimbal_path):
+        pose = {r.get("id"): r
+                for r in aio.load_json(gimbal_path).get("gimbal_poses", [])}
+        gimbal = [pose.get(views[i].get("id", i)) for i in range(n)]
     return {"camera": camera, "views": views, "coords": coords, "meta": meta,
-            "times": times, "folder": folder, "prefix": prefix, "n": n}
+            "times": times, "gimbal": gimbal, "folder": folder, "prefix": prefix,
+            "n": n}
 
 
 def scenario_doc(scn, i):
@@ -447,6 +456,15 @@ def scenario_doc(scn, i):
     times = scn.get("times")
     if times is not None and times[i] is not None:
         doc["Time_stamp"] = float(times[i])
+    # Gimbal pose [deg] for the stabilizer filter (undo a re-pointing camera).
+    gimbal = scn.get("gimbal")
+    if gimbal is not None and gimbal[i] is not None:
+        gp = gimbal[i]
+        doc["Gimbal_pose"] = {
+            "azimute": float(gp.get("azimute", 0.0)),
+            "altitude": float(gp.get("altitude", 0.0)),
+            "roll": float(gp.get("roll", 0.0)),
+        }
     return doc
 
 
@@ -1643,6 +1661,14 @@ class AircraftViewer:
                 _jsonable({"id": i, **d["Rejection"]})
                 for i, d in enumerate(docs)],
         }
+        # Per-frame confidence weights that actually fed the solver (only the
+        # "joint constrained" weighted mode writes them; omitted when disabled,
+        # i.e. all weights 1). weight_params above says how they were derived.
+        weights = [d.get("Weights") for d in docs]
+        if any(weights):
+            out["computed_weights"] = [
+                None if not w else _jsonable({"id": i, **w})
+                for i, w in enumerate(weights)]
         if filtered:
             out["filtered_coord_wrt_camera"] = filtered_coord
             out["filtered_ypr_deg_wrt_camera"] = filtered_ypr
@@ -2034,8 +2060,14 @@ class AircraftViewer:
             return None
         if self._playing:
             self._stop_play()
+        # Stabilizer filter: when enabled, filter in a gimbal-stabilized world
+        # frame (needs per-frame Gimbal_pose); otherwise filter in the camera
+        # frame exactly as before.
+        stab = (tf.stabilize_rotations_from_docs(docs)
+                if self.algo_params.get("use_stabilizer_filter") else None)
         try:
-            res = tf.filter_scenario(docs, self.filter_params)
+            res = tf.filter_scenario(docs, self.filter_params,
+                                     stabilize_rotations=stab)
         except Exception as exc:  # pragma: no cover - surfaced in the GUI
             self._status.set_text(f"filter failed: {exc}")
             self.fig.canvas.draw_idle()
@@ -2403,6 +2435,12 @@ class AircraftViewer:
         ttk.Checkbutton(frm, text="Input Type: Noisy", variable=noisy) \
             .grid(row=0, column=0, sticky="w", pady=(0, 8))
 
+        # Filter in a gimbal-stabilized world frame (undo a re-pointing camera).
+        stabilize = tk.BooleanVar(win)
+        stabilize.set(bool(cur.get("use_stabilizer_filter", False)))
+        ttk.Checkbutton(frm, text="Use Stabilizer Filter", variable=stabilize) \
+            .grid(row=0, column=1, sticky="w", pady=(0, 8))
+
         ttk.Label(frm, text="Head/Tail solution:") \
             .grid(row=1, column=0, sticky="w")
         combo = ttk.Combobox(frm, state="readonly",
@@ -2480,6 +2518,7 @@ class AircraftViewer:
 
         def _ok():
             params = {"input_noisy": bool(noisy.get()),
+                      "use_stabilizer_filter": bool(stabilize.get()),
                       "head_tail_solution": combo.get(),
                       "velocity_source": vel.get(),
                       "range_reference": rref.get(),
@@ -3149,13 +3188,15 @@ class AircraftViewer:
             return
 
         frames = s["frames"]
-        # The Cmp / Filt grid rows gate their aggregate curves; toggling a row
-        # shows/hides it. The Noisy_GT baseline is always drawn as a reference.
+        # The N_GT / Cmp / Filt grid rows gate their aggregate curves; toggling a
+        # row shows/hides it.
+        show_n = self._variant_curve_visible("Noisy_GT")
         show_c = self._variant_curve_visible("Computed")
         show_f = self._variant_curve_visible(FILT)
 
-        ax2d.plot(frames, s["e2d_n"], color=SCN_NOISY, lw=1.4,
-                  label="Noisy_GT → GT (baseline)")
+        if show_n:
+            ax2d.plot(frames, s["e2d_n"], color=SCN_NOISY, lw=1.4,
+                      label="Noisy_GT → GT (baseline)")
         if show_c:
             ax2d.plot(frames, s["e2d_c"], color=SCN_COMPUTED, lw=1.6,
                       label="Computed → GT")
@@ -3227,13 +3268,14 @@ class AircraftViewer:
             def _yfit(a, *series):
                 a.set_xlim(lo, hi)
                 vals = np.concatenate([np.asarray(sr, float)[m] for sr in series]) \
-                    if m.any() else np.array([])
+                    if (m.any() and series) else np.array([])
                 vals = vals[np.isfinite(vals)]
                 if vals.size:
                     pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
                     a.set_ylim(vals.min() - pad, vals.max() + pad)
 
-            _yfit(ax2d, s["e2d_c"], s["e2d_n"])
+            _yfit(ax2d, *([s["e2d_c"]] if show_c else []),
+                  *([s["e2d_n"]] if show_n else []))
             _yfit(ax3d, s["e3d"])
             _yfit(axang, s["body_angle"])
             _yfit(axroll, s["roll"])

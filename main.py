@@ -96,6 +96,10 @@ JOINT_SIGMA_V_DEG = 1.0    # assumed velocity-direction noise, degrees
 DEFAULT_ALGO_PARAMS = {
     # --- shared across all solutions -------------------------------------
     "input_noisy": True,              # solve from Noisy_GT (else GT)
+    # Filter the trajectory in a gimbal-stabilized world frame (undoes a
+    # re-pointing / lock-delta camera). Off -> filter in the camera frame as
+    # before; needs a per-frame gimbal pose (see trajectory_filter).
+    "use_stabilizer_filter": False,
     "head_tail_solution": "#1",       # see HEAD_TAIL_OPTIONS
     "velocity_source": "vel_vec",     # see VELOCITY_OPTIONS
     "range_reference": "auto",        # see RANGE_REFERENCE_OPTIONS
@@ -187,6 +191,7 @@ def algo_params(doc=None, override=None):
         raise ValueError(f"range_reference must be one of "
                          f"{RANGE_REFERENCE_OPTIONS}, got {p['range_reference']!r}")
     p["input_noisy"] = bool(p["input_noisy"])
+    p["use_stabilizer_filter"] = bool(p["use_stabilizer_filter"])
     try:
         for k in _REQUIRED_FLOAT_PARAMS:
             p[k] = float(p[k])

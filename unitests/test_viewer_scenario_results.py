@@ -7,7 +7,7 @@ import pytest
 import matplotlib.pyplot as plt
 
 import main as algo
-from viewer import AircraftViewer
+from viewer import AircraftViewer, COLUMNS
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INPUT = os.path.join(ROOT, "inputs", "aircraft_input.json")
@@ -82,6 +82,31 @@ def test_series_matches_single_frame_helpers(viewer):
     assert s["e3d"][0] == pytest.approx(algo.keypoint_errors_3d(d)["mean"])
     assert s["body_angle"][0] == pytest.approx(ang["body_angle"])
     assert s["roll"][0] == pytest.approx(ang["roll"])
+
+# ── baseline (Noisy_GT -> GT) curve is toggleable ─────────────────────────────
+
+def _set_variant_cells(v, variant, on):
+    """Check/uncheck every 2D/3D grid cell of ``variant`` (gates its curve)."""
+    for c, (_k, kind, _lbl) in enumerate(COLUMNS):
+        if kind in ("2D", "3D"):
+            v.visible[(c, variant)] = on
+
+_BASELINE = "Noisy_GT → GT (baseline)"
+
+def _ax2d_labels(v):
+    return [ln.get_label() for ln in v._ax_sc2d.get_lines()]
+
+def test_noisy_baseline_curve_toggles_with_grid_row(viewer):
+    _mini_scenario(viewer, n=4, noisy=True)
+    viewer._on_view("Scenario results")
+
+    _set_variant_cells(viewer, "Noisy_GT", True)
+    viewer.render()
+    assert _BASELINE in _ax2d_labels(viewer)
+
+    _set_variant_cells(viewer, "Noisy_GT", False)
+    viewer.render()
+    assert _BASELINE not in _ax2d_labels(viewer)
 
 # ── rejected frames on the scenario plots ─────────────────────────────────────
 

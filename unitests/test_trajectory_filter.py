@@ -295,6 +295,42 @@ def test_scenario_output_omits_filtered_before_filtering(viewer):
     assert "filtered_coord_wrt_camera" not in out
 
 
+def test_scenario_output_saves_per_frame_weights(viewer):
+    # The confidence weights that fed a weighted solve must be saved for repro.
+    _load_mini_scenario(viewer)
+    viewer.algo_params = dict(viewer.algo_params,
+                              head_tail_solution="joint constrained")
+    viewer.weight_params = dict(viewer.weight_params, disable_weights=False)
+    viewer._on_solve_full(None)
+    out = viewer._build_scenario_output()
+    assert "computed_weights" in out
+    assert len(out["computed_weights"]) == viewer._scenario["n"]
+    w0 = next(w for w in out["computed_weights"] if w is not None)
+    assert set(aio.KEYPOINTS_2D) <= set(w0)
+
+
+def test_scenario_output_omits_weights_when_disabled(viewer):
+    _load_mini_scenario(viewer)                 # default: weights disabled
+    out = viewer._build_scenario_output()
+    assert "computed_weights" not in out
+
+
+def test_scenario_output_is_complete_for_reproduction(viewer):
+    # Save All must carry inputs (GT), the noise realisation, every parameter
+    # set, provenance and the outputs -- enough to analyse and reproduce a run.
+    _load_mini_scenario(viewer)
+    viewer._on_solve_full(None)
+    out = viewer._build_scenario_output()
+    for key in ("camera", "camera_view", "coords_wrt_camera", "metadata",
+                "noisy_camera_view", "noisy_metadata", "noise_params",
+                "algorithm_params", "weight_params", "filter_params",
+                "frame_times_s", "software", "scenario_source",
+                "computed_coord_wrt_camera", "computed_ypr_deg_wrt_camera",
+                "computed_camera_view", "computed_rejection",
+                "filtered_coord_wrt_camera"):
+        assert key in out, f"Save All missing {key!r}"
+
+
 def test_scenario_results_renders_with_filter(viewer):
     _load_mini_scenario(viewer)
     viewer._on_filter_all(None)

@@ -3,6 +3,57 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-16 — Stabilizer filter for a re-pointing (lock-delta) camera
+
+### Cause
+- When the gimbal does not keep the target centred but tracks `centre + lock_delta`
+  (per-frame offset; may be random, a constant bias, or a slow drift — assume
+  nothing), the camera frame re-points every frame. The single-frame solve is
+  unaffected (the bearing is an unknown of the fit), but the trajectory filter
+  smooths in the camera frame, so a world-smooth track becomes jittery / a
+  world-constant bias becomes a drift. A non-zero-mean offset cannot be averaged
+  out; it must be removed with the known gimbal pose.
+- `TEST4_with_delta` exposed it: filtering made things worse, and Solve Full
+  (online pipeline) disagreed with the manual Solve-by-Frame → Fix Flip → Refit →
+  Filter sequence.
+
+### Method
+- `reconstruction_utils.stabilizer_rotation(az, alt, roll)` builds the per-frame
+  camera→world rotation `M = [r̂ û f̂]·diag(1,-1,1)` (world ENU; the data
+  generator's camera basis, Y-flipped to this viewer's Y-down frame — a proper
+  rotation). Convention reverse-engineered from
+  `/home/borisef/projects/ABT_RoutesGui/atraf/atraf_utils.py` and validated against
+  ground truth to ~1e-4 m.
+- `trajectory_filter.filter_scenario(..., stabilize_rotations=...)` filters in the
+  stabilized frame (measurement rotated in by `M`, LOS covariance follows) and maps
+  the result back by `Mᵀ`, so the `Filtered` block stays in the camera frame.
+  Default `None` → camera-frame filtering, byte-for-byte unchanged.
+  `stabilize_rotations_from_docs(docs)` builds the list from each doc's `Gimbal_pose`.
+- `GUI/viewer.py`: `load_scenario` reads `*_gimbal_pose.json`; `scenario_doc`
+  attaches `doc["Gimbal_pose"]`; new AlgoParams toggle `use_stabilizer_filter`
+  (checkbox in Set Algo Params, default off) wired through `_on_filter_all`.
+- `online_pipeline.py`: `OnlineTracker` / `OnlineFilter` apply the same per-frame
+  `M`, so Solve Full stabilizes identically to the batch Filter All.
+- `main.py`: `use_stabilizer_filter` added to `DEFAULT_ALGO_PARAMS` (bool).
+
+### Results
+- `TEST4_with_delta`: filtered keypoint error 1.04 m → 0.66 m (−37%). Delta-free
+  `TEST4`: unchanged (sub-mm) on or off — stabilize/un-stabilize is a near-identity
+  round trip when the gimbal already tracks the centre.
+- Solve Full == manual four-step sequence, frame for frame (filtered xyz/ypr diff
+  0.0 over 140 frames of `TEST4_with_delta`).
+- Tests: new `unitests/test_stabilizer_filter.py` (convention vs GT,
+  identity==camera-frame, the re-pointing win, Solve-Full-vs-batch parity, the
+  GUI rotation builder); existing filter/online suites still pass.
+- Docs: Part IV subsection "Stabilizer Filter — a re-pointing (lock-delta) camera"
+  in `docs/3D-2D_analysis_of_aircraft.md`; `docs/known_issues.md` issue #2 marked
+  fixed.
+
+### Also
+- `GUI/viewer.py`: the Scenario-results upper panel's "Noisy_GT → GT (baseline)"
+  curve is now gated by the N_GT grid row (it was always-on and untoggleable);
+  zoom autoscale uses only the visible 2D series.
+
 ## 2026-12-16 — Solve Full becomes a single causal (real-time) pass
 
 ### Cause
@@ -45,6 +96,21 @@ reconstruction of an aircraft modeled as a 4-keypoint cross).
   dominated by the solver), 1000 solved, 9 flips switched, 1000 refit, 996
   filtered + 4 predicted. Full suite: 603 passed (1 pre-existing unrelated
   failure, `test_results_errors_2d_structure`).
+
+### Save All completeness
+- `_build_scenario_output` (Save All) now also writes `computed_weights` -- the
+  per-frame confidence weights that fed a weighted "joint constrained" solve
+  (omitted when weighting is disabled, i.e. all weights 1). With this, one saved
+  JSON holds everything a re-run or an error analysis needs: the GT inputs
+  (camera / camera_view / coords_wrt_camera / metadata), the exact noisy inputs
+  used (noisy_camera_view / noisy_metadata) and their `noise_params`
+  (seed + sigmas), every parameter set (algorithm / weight / filter, plus the
+  flip_fix / rigid_refit run params), `frame_times_s`, the code version
+  (`software`) and source (`scenario_source`), and all outputs (computed_* ,
+  filtered_*, computed_rejection, computed_weights, flip_fix, rigid_refit).
+- Tests: Save All saves per-frame weights when weighting is on and omits them
+  when off; a completeness test guards that every params/inputs/outputs section
+  is present after a full solve.
 
 ## 2026-12-15 — GUI: Solve Full runs the whole scenario pipeline
 

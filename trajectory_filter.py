@@ -626,7 +626,28 @@ def _filter_rotation(t, idx, rots, channels, p, scale=None):
 # --------------------------------------------------------------------------- #
 # Scenario pipeline
 # --------------------------------------------------------------------------- #
-def filter_scenario(docs, params=None):
+def stabilize_rotations_from_docs(docs):
+    """Per-frame camera->world rotations from each doc's ``Gimbal_pose``, or None.
+
+    Returns a list (one entry per doc: a 3x3 rotation, or ``None`` for a frame
+    with no gimbal pose) to pass as ``filter_scenario``'s ``stabilize_rotations``.
+    Returns ``None`` when no frame carries a gimbal pose, so the caller falls back
+    to plain camera-frame filtering.
+    """
+    rots = []
+    any_pose = False
+    for doc in docs:
+        gp = doc.get("Gimbal_pose")
+        if gp is None:
+            rots.append(None)
+            continue
+        any_pose = True
+        rots.append(ru.stabilizer_rotation(
+            gp.get("azimute", 0.0), gp.get("altitude", 0.0), gp.get("roll", 0.0)))
+    return rots if any_pose else None
+
+
+def filter_scenario(docs, params=None, stabilize_rotations=None):
     """Filter the per-frame poses of a scenario; return one block per frame.
 
     ``docs`` is the scenario's list of per-frame documents (each already solved,
@@ -643,9 +664,24 @@ def filter_scenario(docs, params=None):
     first usable measurement of every quantity -- the filter is causal) or a
     gap with ``fill_rejected`` off gets ``doc["Filtered"] = None``. Raw
     ``Computed`` data is never modified.
+
+    ``stabilize_rotations`` optionally stabilizes a re-pointing (gimbal / lock-
+    delta) camera: a length-``n`` list of 3x3 rotations (or ``None`` per frame) that
+    map each frame's camera coordinates to a fixed world-oriented frame (see
+    ``reconstruction_utils.stabilizer_rotation``). Measurements are filtered in that
+    frame -- where a world-smooth track really is smooth -- and the result mapped
+    back, so the output contract is unchanged. ``None`` (default) filters in the
+    camera frame exactly as before.
     """
     p = filter_params(override=params)
     n = len(docs)
+    stab = stabilize_rotations
+
+    def _stab(i):
+        """Frame ``i``'s camera->world rotation, or None when not stabilizing."""
+        if stab is None or i >= len(stab):
+            return None
+        return None if stab[i] is None else np.asarray(stab[i], float)
     results = [None] * n
     for d in docs:
         d["Filtered"] = None
@@ -675,12 +711,23 @@ def filter_scenario(docs, params=None):
         meas_mask[i] = True
         for k, v in _usable_flags(doc).items():
             use[k][i] = v
-        Rm[i] = st["R"]
+        R_cam = np.asarray(st["R"], float)
         geom["body_len"][i] = st["body_len"]
         geom["wing_span"][i] = st.get("wing_span", 0.0)
         geom["cross"][i] = st.get("cross", 0.5)
-        xyz[i] = st["xyz"] + (_ref_offset(geom["body_len"][i], geom["cross"][i],
-                                          Rm[i]) if track_wing else 0.0)
+        # Tracked point and pose in the camera frame; then (optionally) rotate
+        # both into the stabilized frame. _position_cov is computed on the
+        # stabilized xyz, which gives exactly the rotated LOS covariance.
+        xyz_cam = np.asarray(st["xyz"], float) + (
+            _ref_offset(geom["body_len"][i], geom["cross"][i], R_cam)
+            if track_wing else 0.0)
+        Mi = _stab(i)
+        if Mi is not None:
+            Rm[i] = Mi @ R_cam
+            xyz[i] = Mi @ xyz_cam
+        else:
+            Rm[i] = R_cam
+            xyz[i] = xyz_cam
         covs[i] = _position_cov(xyz[i], doc, p)
 
     if not meas_mask.any():              # nothing to filter
@@ -746,9 +793,15 @@ def filter_scenario(docs, params=None):
                 or not np.all(np.isfinite(gi)):
             continue                     # no estimate yet (causal warm-up)
         R = rot[i].as_matrix()
+        c = center[i]
+        Mi = _stab(i)
+        if Mi is not None:               # stabilized frame -> camera frame
+            R = Mi.T @ R
+            c = Mi.T @ c
         if track_wing:                   # tracked point -> body centre
-            center[i] = center[i] - _ref_offset(gi[0], gi[2], R)
-        P = keypoints_from_rotation(center[i], R, *gi)
+            c = c - _ref_offset(gi[0], gi[2], R)
+        center[i] = c                    # report the body centre (camera frame)
+        P = keypoints_from_rotation(c, R, *gi)
 
         coords_3d = {name: [float(v) for v in Pk]
                      for name, Pk in zip(aio.KEYPOINTS_3D, P)}

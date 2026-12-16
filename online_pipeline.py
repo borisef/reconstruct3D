@@ -389,7 +389,7 @@ class OnlineFilter:
         return True, 1.0 if usable else self.p["unusable_noise_scale"]
 
     # -- one frame ---------------------------------------------------------- #
-    def step(self, meas, t_i, dt, camera):
+    def step(self, meas, t_i, dt, camera, M=None):
         p = self.p
         if meas is None and not self.started:
             return None                             # nothing measured yet
@@ -407,6 +407,9 @@ class OnlineFilter:
         if not (np.all(np.isfinite(center)) and np.all(np.isfinite(gvals))):
             return None
         Rm = R.as_matrix()
+        if M is not None:                           # stabilized frame -> camera
+            Rm = M.T @ Rm
+            center = M.T @ center
         body_len, wing_span, cross = gvals
         c = center - _ref_offset(body_len, cross, Rm) if self.track_wing else center
         P = keypoints_from_rotation(c, Rm, body_len, wing_span, cross)
@@ -565,6 +568,9 @@ class OnlineTracker:
         self.ap = algo_params
         self.wp = weight_params
         self.fp = filter_params(override=filter_overrides)
+        # Filter in a gimbal-stabilized world frame (undo a re-pointing camera),
+        # matching the batch Filter All. Per frame, None when off or no pose.
+        self.stabilize = bool((algo_params or {}).get("use_stabilizer_filter"))
         self.flip_params = dict(ff.FLIP_PARAMS)
         self.geom = _RunningGeometry(self.fp["refit_history_frames"],
                                      rr.REFIT_PARAMS["min_usable"])
@@ -597,18 +603,35 @@ class OnlineTracker:
         t = self.anchor[0] + (s - self.anchor[1])
         return t if t > self.t_prev else step
 
-    def _measurement(self, doc):
+    def _stab_rotation(self, doc):
+        """Frame camera->world rotation from its Gimbal_pose, or None (off / no
+        pose) -- the online analogue of ``stabilize_rotations_from_docs``."""
+        if not self.stabilize:
+            return None
+        gp = doc.get("Gimbal_pose")
+        if gp is None:
+            return None
+        return ru.stabilizer_rotation(gp.get("azimute", 0.0),
+                                      gp.get("altitude", 0.0),
+                                      gp.get("roll", 0.0))
+
+    def _measurement(self, doc, M=None):
         """The filter's per-frame measurement (solver frame), or None for a
-        gap -- mirrors ``filter_scenario``'s extraction."""
+        gap -- mirrors ``filter_scenario``'s extraction. ``M`` (if given) rotates
+        the tracked point and pose into the stabilized frame; _position_cov on
+        the stabilized xyz is exactly the rotated LOS covariance."""
         st = _measured_stats(doc)
         if st is None:
             return None
-        R = st["R"]
+        R = np.asarray(st["R"], dtype=float)
         body_len = st["body_len"]
         wing_span = st.get("wing_span", 0.0)
         cross = st.get("cross", 0.5)
         xyz = np.asarray(st["xyz"], dtype=float) + \
             (_ref_offset(body_len, cross, R) if self.track_wing else 0.0)
+        if M is not None:
+            xyz = M @ xyz
+            R = M @ R
         return {"xyz": xyz, "cov": _position_cov(xyz, doc, self.fp),
                 "R": Rotation.from_matrix(R),
                 "geom": {"body_len": body_len, "wing_span": wing_span,
@@ -649,11 +672,12 @@ class OnlineTracker:
                 if rr.refit_frame(doc, geom_i, rr.REFIT_PARAMS["unreject"]):
                     c["refit"] += 1
 
-        # 5. filter this frame
+        # 5. filter this frame (optionally in a gimbal-stabilized world frame)
         t_i = self._time(doc)
         dt = 0.0 if self.i == 0 else t_i - self.t_prev
-        block = self.filt.step(self._measurement(doc), t_i, dt,
-                               doc["Camera_parameters"])
+        M = self._stab_rotation(doc)
+        block = self.filt.step(self._measurement(doc, M), t_i, dt,
+                               doc["Camera_parameters"], M)
         doc["Filtered"] = block
         if block is not None:
             c["filtered" if block["source"] == "measured" else "predicted"] += 1
