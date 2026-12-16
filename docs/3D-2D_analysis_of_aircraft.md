@@ -61,7 +61,13 @@ cross ("+") with four keypoints (tail, nose, two wingtips).
   - [Deciding when not to answer](#deciding-when-not-to-answer)
   - [An ambiguity that cannot be resolved from one image](#an-ambiguity-that-cannot-be-resolved-from-one-image)
   - [Complete algorithm](#complete-algorithm)
-  - [Extension to several frames](#extension-to-several-frames)
+  - [Defaults in the implementation](#defaults-in-the-implementation)
+  - [From one frame to a scenario](#from-one-frame-to-a-scenario)
+- [Part IV — The multi-frame pipeline](#part-iv--the-multi-frame-pipeline)
+  - [Fix Flip — resolving the roll per frame](#fix-flip--resolving-the-roll-per-frame)
+  - [Rigid Refit — one geometry, pose re-solved](#rigid-refit--one-geometry-pose-re-solved)
+  - [Trajectory Filter — causal smoothing of the track](#trajectory-filter--causal-smoothing-of-the-track)
+  - [Causality and honesty](#causality-and-honesty)
 - [Appendix](#appendix)
 - [Reference implementation](#reference-implementation)
 - [Corrections vs. original](#corrections-vs-original)
@@ -860,25 +866,175 @@ intrinsics $f, c_x, c_y$; noise levels $\sigma_{\text{px}}, \sigma_V$.
    in pixels and the view angle; apply the hard and soft reasons above; return the
    verdict **with** the estimate, never the estimate alone.
 
-### Extension to several frames
+### Defaults in the implementation
+
+The code (`DEFAULT_ALGO_PARAMS` in `main.py`) follows the rule above — *set every
+bound at the physical limit, never at the expected value* — so its defaults are
+deliberately loose and only fire on genuinely impossible frames:
+
+| Parameter | Default | Role |
+|-----------|---------|------|
+| `ratio_max` ($k$) | `6.0` | shape ratio bound $(1/k)L_2 \le L_1 \le k L_2$. $k = 3$ was too tight: it clamped real wide-wing targets (TEST4 has $L_1/L_2 = 10/20 = 0.5$) and rejected good frames. |
+| `alpha_min / max` | `0.0 / 1.0` | wing attachment point on the body segment. |
+| `L1_min/max`, `L2_min/max` | off | absolute size boxes; left open unless a size range is known. |
+| `p_value` | `1e-5` | chi-square fit test; loosened from `1e-3`, which flagged frames whose only fault was a noise model slightly tighter than the data. Set `sigma_px` / `sigma_V_deg` to the real noise to tighten it back. |
+| `cond_max` | `1e7` | ill-conditioning safety net. |
+| `gate_px` | `120.0` | minimum projected body/wing length [px] for the size to be observable. |
+| `gate_angle_min/max_deg` | `8.0 / 80.0` | view-angle gates: nose-on (below, $L_1$ unobservable) and broadside (above, $L_2$/roll unobservable). |
+| `gate_sigma_alpha` | `0.05` | $\alpha$-observability gate. |
+
+The observability gates (`gate_*`) are implementation extensions beyond this
+note's analysis; they encode the degeneracies discussed under
+[Limits of the sequential solution](#limits-of-the-sequential-solution) as
+explicit soft-reject reasons. See `docs/rejection_parameters.md` for the full
+tuning guide and `docs/log_changes.md` for the dated history of these values.
+
+The per-keypoint confidence weights of [Confidence weights](#confidence-weights)
+are **off by default** (`disable_weights = True`): the stored weighting derives
+each weight from a keypoint's pixel error against ground truth, so it is a
+*simulation oracle* — useful for Monte-Carlo studies, but it cannot run on real
+data, where the detector's own scores take its place. See
+[Causality and honesty](#causality-and-honesty).
+
+### From one frame to a scenario
 
 $L_1$, $L_2$ and $\alpha$ are constants of the aircraft, while the pose changes
-from frame to frame. With $K$ frames, solve one problem with the three shape
-parameters shared and five pose parameters per frame:
+from frame to frame. One option is a single batch fit that shares the three shape
+parameters across $K$ frames and keeps five pose parameters per frame
+($3 + 5K$ unknowns, $10K$ residuals); as soon as the view angle changes between
+frames, the degeneracies of a single image disappear, because a size invisible in
+one frame is fixed by the others.
 
-$$\min_{\ell_1, \ell_2, \alpha,\ \{\vec{r}_k, u_{m,k}, v_{m,k}\}}
-\sum_{k=1}^{K} \left[ \sum_{i=1}^{4} \lVert \mathbf{e}_{i,k} \rVert^2 + \lVert \mathbf{e}_{V,k} \rVert^2 \right],$$
+The implementation does **not** take the batch route. A batch solve is offline
+(it needs all frames at once) and couples every frame to every other, so one bad
+frame can disturb the whole track. Instead it uses a **staged, strictly causal
+pipeline** — a live tracker that, at frame $i$, has only seen frames $\le i$. The
+three stages, run in order after the per-frame solve, are the subject of Part IV.
 
-which has $3 + 5K$ unknowns and $10K$ residuals. One caution: each frame's sizes
-scale with that frame's range, so with shared sizes the per-frame range errors no
-longer cancel out of the problem; either keep the ranges fixed and accept the
-averaged scale error, or add each range as an unknown with a residual
-$(D_k - D_k^{\text{meas}})/\sigma_D$. As soon as the view angle changes between
-frames, the degenerate views stop being a problem, because a size that is invisible
-in one frame is fixed by the others. The constraints and weights of Part III carry
-over unchanged: the shape bounds are imposed once on the shared parameters instead
-of once per frame, which makes them stronger, and each frame keeps its own weights
-and its own reject verdict. **This extension has not yet been tested numerically.**
+---
+
+## Part IV — The multi-frame pipeline
+
+The single-frame solve of Parts II–III is run once per frame (`solve_document` in
+`main.py`), and three multi-frame stages then refine the scenario, in this fixed
+order (the GUI's **Solve Full** button, `GUI/viewer.py`):
+
+$$\textbf{Solve by Frame}\ \longrightarrow\ \textbf{Fix Flip}\ \longrightarrow\
+\textbf{Rigid Refit}\ \longrightarrow\ \textbf{Filter All}.$$
+
+Each later stage invalidates the output of the ones after it, which is why the
+order is fixed. Every stage is causal and uses no ground truth (see
+[Causality and honesty](#causality-and-honesty)).
+
+### Fix Flip — resolving the roll per frame
+
+The $180°$ roll ambiguity of
+[An ambiguity that cannot be resolved from one image](#an-ambiguity-that-cannot-be-resolved-from-one-image)
+is where a knife-edge (broadside) view lets the solver land on the inverted
+branch: the wing tilt comes out $\sim 150$–$170°$ wrong while everything else is
+right. **Fix Flip** (`fix_flips` in `flip_fix.py`) resolves it **strictly per
+frame** — it decides and corrects each frame from that frame alone (its own
+keypoints, fin, velocity, range and solved size); no other frame, past or future,
+is consulted. Per frame it:
+
+1. **Builds branch candidates** from the current solution: `solved` (as is),
+   `mirror` (roll $180°$ about the body axis — the ambiguity above), `head_tail`
+   (nose turned $180°$ about the wing axis, offered when the velocity test flags
+   the nose pointing against $\vec{V}$) and, as a fallback, `fin_fit` (pose
+   refitted with a free wingspan to match the fin when the span is unmeasurable).
+2. **Decides by the fin first.** This is exactly the *keypoint off the wing
+   plane* named as a resolver in Part III: when the frame carries an observed fin
+   tip (`Tail_top_2D`), each branch predicts a fin image direction, and the branch
+   whose prediction best matches the observed fin wins — provided it clears
+   `fin_min_cos_gap` over the next-best and the fin is at least `fin_min_px` long.
+   The fin is most visible at the knife-edge, exactly where the other cues fail.
+3. **Falls back to velocity**, then to *undecided*. If no fin decides it, the
+   nose-vs-velocity test can select `head_tail`; otherwise the solved branch is
+   kept (nothing in that one frame disambiguates it).
+4. **Recovers curable rejects.** A frame hard-rejected for a flip-type reason
+   (e.g. `BODY_AXIS_FLIPPED`, `FIT_INCONSISTENT`) is re-accepted if the switched
+   branch passes all the Part III checks, when `unreject` is on.
+
+Parameters live in `FLIP_PARAMS`.
+
+### Rigid Refit — one geometry, pose re-solved
+
+The aircraft is rigid, so $L_1$, $L_2$, $\alpha$ are the same in every frame, yet
+the per-frame solver estimates them freely. At a knife-edge view it trades span
+for roll — a too-short wing with a large roll error — because both reproject
+almost identically. **Rigid Refit** (`refit_scenario` in `rigid_refit.py`) removes
+that freedom:
+
+1. **Causal geometry** (`causal_geometry`): frame $i$'s size is the median of the
+   solver-accepted $L_1$, $L_2$, $\alpha$ over a trailing window
+   $[i - \texttt{history\_frames} + 1,\ i]$ (`history_frames = 0` means all frames
+   so far). Only frames the solver flagged *usable* count, and a window needs at
+   least `min_usable` of them or the last estimate is held. Frame $i$ uses no
+   frame $> i$.
+2. **Pose-only refit:** each frame's rotation and reference-point bearing are
+   re-solved with $L_1$, $L_2$, $\alpha$ **fixed** at that causal estimate, seeded
+   from the current solution and using the same weighted reprojection + velocity
+   residuals as the joint solver. With the true size imposed, the roll becomes
+   observable again at the knife-edge. If the frame has an observed fin, the roll
+   mirror and head/tail turn are re-fit too and the fin picks the branch, as in
+   Fix Flip.
+3. **Recovers curable rejects** (`BOUND_ACTIVE`, `L2_RANGE_NOT_MET`,
+   `NONPHYSICAL`, `FIT_INCONSISTENT`, `BODY_AXIS_FLIPPED`) when `unreject` is on.
+
+Parameters live in `REFIT_PARAMS`. On a 120-frame TEST4 window this stage
+re-accepted all but one of the frames the solver had rejected and cut the
+worst-case rotation error roughly in half.
+
+### Trajectory Filter — causal smoothing of the track
+
+The last stage treats the scenario as one rigid body in smooth motion and smooths
+the per-frame poses over time (`filter_scenario` in `trajectory_filter.py`). It is
+a post-process: it reads the accepted Computed poses and writes a separate
+`Filtered` block per frame, never touching the raw Computed data.
+
+- **Model:** a constant-acceleration (white-noise-jerk) **Kalman** filter, or a
+  trailing-window **polynomial** fit (degree `poly_degree`, window `window_size`).
+  Both are forward-only: at frame $i$ the Kalman filter has integrated only
+  measurements up to $i$, and the polynomial fits only the trailing window
+  $[\,i - \texttt{window} + 1,\ i\,]$.
+- **Position** is filtered as one 3-D state (or per-axis if only some channels are
+  selected), with an isotropic or line-of-sight measurement-noise model (range
+  error along the LOS, bearing error across it).
+- **Rotation** is filtered on $SO(3)$ by default — no gimbal lock and no angle
+  wrap — or per Euler angle in the legacy mode.
+- **Geometry** is held at a single causal estimate (an expanding median over the
+  frames seen so far), or itself filtered, or taken per frame.
+- **Gaps** (rejected frames) are either filled by the model's prediction (no
+  measurement update) when `fill_rejected` is on, or left empty.
+
+Timestamps come from the scenario's trajectory file when present, else a uniform
+grid. Parameters live in `DEFAULT_FILTER_PARAMS`; `docs/filter_sensitivity_TEST4.md`
+records a parameter sweep.
+
+### Causality and honesty
+
+Two properties hold for the whole pipeline, and both were checked against the
+code:
+
+- **No future frames.** Every temporal computation uses only frames $\le i$:
+  Fix Flip is per-frame; Rigid Refit's geometry is a trailing-window / expanding
+  median; the filter's Kalman pass is forward-only and its polynomial pass fits a
+  trailing window. There is no backward smoothing (no RTS pass, no `filtfilt`, no
+  two-sided window), so the pipeline is realisable as a live tracker — and is in
+  fact run that way by the GUI's **Solve Full**, a single causal forward pass
+  that solves, flip-fixes, rigid-refits and filters each frame as it arrives
+  (`online_pipeline.py`), carrying the rigid-size window and the filter state
+  forward instead of sweeping the scenario four times.
+- **No ground truth at inference.** The solve, Fix Flip, Rigid Refit and Filter
+  stages read only measured quantities (the noisy 2D keypoints, velocity, range
+  and the observed fin). The one place ground truth enters — the per-keypoint
+  confidence weights (`compute_weights`) — is a simulation oracle, disabled by
+  default (`disable_weights = True`); on real data the detector's own scores are
+  used instead.
+
+This has been exercised end-to-end on the real TEST4 scenario (7121 frames):
+Solve → Fix Flip → Rigid Refit → Filter runs cleanly, and on a representative
+120-frame window the filtered max-axis rotation error stayed below $1°$.
 
 ---
 
@@ -964,3 +1120,7 @@ v4 change list):
     quality. Detector scores are now carried as per-point weights.
 11. **Editorial:** duplicate figure numbers, the unfinished pinhole-figure note and
     the stray $Z_M$ subscript were fixed; the raw LaTeX dump at the end was removed.
+12. **Several frames:** the untested batch-solve sketch was replaced by
+    [Part IV](#part-iv--the-multi-frame-pipeline), which documents the staged,
+    strictly causal pipeline (Fix Flip, Rigid Refit, Trajectory Filter) that the
+    code actually implements, now verified end-to-end on the TEST4 scenario.

@@ -3,6 +3,49 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-16 — Solve Full becomes a single causal (real-time) pass
+
+### Cause
+- Solve Full swept the scenario four times (Solve by Frame, Fix Flip, Rigid
+  Refit, Filter All). The algorithms are all causal (frame i uses only frames
+  <= i), so the four sweeps can be fused into one forward loop that mimics a
+  live tracker, processing each frame as it "arrives".
+
+### Method
+- New module `online_pipeline.py`:
+  - `OnlineTracker.push(doc)` runs solve -> fix flip -> rigid refit -> filter on
+    one frame, carrying the history forward: a running rigid-size window
+    (`_RunningGeometry`, the streaming form of `rigid_refit.causal_geometry`)
+    and a streaming trajectory filter (`OnlineFilter`). It snapshots each
+    frame's SOLVER geometry right after the solve, before Fix Flip / Rigid Refit
+    overwrite Computed, so the size window sees the same inputs the batch
+    `causal_geometry` does.
+  - The filter is streamed with the SAME math as `trajectory_filter`: Kalman
+    steppers reuse its `_ca_block` / `_kf_update`; the poly / hold / median /
+    SO(3) / euler estimators mirror its inner computations. Full parity across
+    every option (kalman/poly, so3/euler, isotropic/los, all geometry_mode,
+    all unusable_policy, partial channels, fill/reproject).
+  - Reuses the per-frame primitives unchanged: `main.solve_document`,
+    `flip_fix.fix_frame`, `rigid_refit.refit_frame`.
+- `GUI/viewer.py`: `_on_solve_full` now runs `OnlineTracker` in one pass (status
+  line "solve full (real-time): …") and records the same `flip_fix_run` /
+  `rigid_refit_run` / `filtered` scenario state for Save All. The four
+  individual step buttons are unchanged (batch, for inspecting one step).
+
+### Results
+- New `unitests/test_online_pipeline.py`: the online pass matches the batch
+  four-pass pipeline frame for frame (Computed bit-for-bit, Filtered within
+  1e-6) across 11 filter configurations; a prefix-stability test confirms a
+  frame's result does not change when later frames are appended (causal).
+- `test_trajectory_filter.py` Solve Full tests updated for the single-pass
+  behaviour (it no longer delegates to the four handlers; the
+  press-Solve-Full-equals-pressing-the-four-buttons snapshot test is kept as the
+  regression guarantee).
+- TEST4, 1000 frames, joint constrained: one pass in ~24 s (~24 ms/frame,
+  dominated by the solver), 1000 solved, 9 flips switched, 1000 refit, 996
+  filtered + 4 predicted. Full suite: 603 passed (1 pre-existing unrelated
+  failure, `test_results_errors_2d_structure`).
+
 ## 2026-12-15 — GUI: Solve Full runs the whole scenario pipeline
 
 ### Cause

@@ -90,6 +90,7 @@ import main as algo  # noqa: E402  (solver + shared results/stats helpers)
 import trajectory_filter as tf  # noqa: E402  (temporal trajectory filtering)
 import flip_fix as ff  # noqa: E402  (per-frame up/down flip fix)
 import rigid_refit as rr  # noqa: E402  (multi-frame fixed-size pose refit)
+import online_pipeline as op  # noqa: E402  (single-pass real-time pipeline)
 from aircraft_frame import AircraftFrame  # noqa: E402
 
 
@@ -1311,30 +1312,68 @@ class AircraftViewer:
         self._apply_scenario_frame()
 
     def _on_solve_full(self, _event):
-        """Solve Full button: the whole scenario pipeline in one click.
+        """Solve Full button: the whole scenario pipeline in ONE causal pass.
 
-        Runs Solve by Frame -> Fix Flip -> Rigid Refit -> Filter All with the
-        current parameters, exactly as pressing those four buttons in turn
-        would (each step's own progress shows in the status line). It stops at
-        the first step that fails or finds nothing to do, leaving that step's
-        message in the status line; otherwise the status line sums up all four.
+        Runs solve -> fix flip -> rigid refit -> filter frame by frame
+        (``online_pipeline.OnlineTracker``), as a live tracker would: frame i
+        is processed as it "arrives", using only frames <= i (the rigid-size
+        window and the filter state are carried forward). This replaces the old
+        four full sweeps; the result matches them frame for frame
+        (unitests/test_online_pipeline.py). The four individual buttons remain
+        for inspecting a single step in isolation.
         """
         if self._scenario is None:
             self._show_info("Solve Full", "Load a scenario first.")
             return None
         if self._playing:
             self._stop_play()
-        done = []
-        for step in (self._on_solve_by_frame, self._on_fix_flip,
-                     self._on_rigid_refit, self._on_filter_all):
-            summary = step(None)
-            if summary is None:
-                return None
-            done.append(summary)
-        self._status.set_text(self._status_text() + "  [solve full: "
-                              + "; ".join(done) + "]")
+        docs = self._scenario["docs"]
+        n = len(docs)
+        if n == 0:
+            return None
+        step = max(1, n // 40)          # repaint ~40 times (redraw cost adds up)
+
+        def _progress(k, _n):
+            if k % step == 0 or k == _n:
+                self._status.set_text(f"Solve Full (real-time)… {k}/{_n}")
+                self.fig.canvas.draw_idle()
+                self.fig.canvas.flush_events()
+
+        try:
+            tracker = op.OnlineTracker(
+                algo_params=self.algo_params, weight_params=self.weight_params,
+                filter_overrides=self.filter_params)
+            c = tracker.run(docs, progress=_progress)
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"solve full failed: {exc}")
+            self.fig.canvas.draw_idle()
+            return None
+
+        # Record the run for Save All, the same blocks the batch steps record.
+        self._scenario["flip_fix_run"] = {"params": dict(ff.FLIP_PARAMS)}
+        self._scenario["rigid_refit_run"] = {
+            "params": {"unreject": rr.REFIT_PARAMS["unreject"],
+                       "history_frames": int(self.filter_params.get(
+                           "refit_history_frames", 0)),
+                       "min_usable": rr.REFIT_PARAMS["min_usable"]},
+            "final_geometry": tracker.last_geometry}
+        self._scenario["filtered"] = True
+        self._last_solve_source = \
+            "Noisy_GT" if self.algo_params["input_noisy"] else "GT"
+        self._set_save_all_enabled(c["failed"] == 0 and n > 0)
+        self._sync_visibility()
+        self._auto_show_variant("Computed")
+        self._auto_show_variant(FILT)
+        summary = (f"solved {c['solved']}/{n}"
+                   + (f", {c['failed']} failed" if c["failed"] else "")
+                   + f"; flip {c['switched']} switched; refit {c['refit']}"
+                   + f"; filtered {c['filtered']}/{n}, {c['predicted']} predicted")
+        self._status.set_text(self._status_text()
+                              + f"  [solve full (real-time): {summary}]")
+        self._grid.draw()
+        self.render()
         self.fig.canvas.draw_idle()
-        return "; ".join(done)
+        return summary
 
     def _on_solve_by_frame(self, _event):
         """Solve by Frame button: solve every scenario frame on its own.

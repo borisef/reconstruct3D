@@ -509,26 +509,33 @@ def test_solve_full_requires_a_scenario(viewer, monkeypatch):
     assert shown == ["Solve Full"] and calls == []
 
 
-def test_solve_full_runs_the_four_steps_in_order(viewer, monkeypatch):
-    _load_mini_scenario(viewer)
+def test_solve_full_runs_as_one_online_pass(viewer, monkeypatch):
+    # Solve Full is now a single causal pass (online_pipeline), not a delegation
+    # to the four batch handlers: those must NOT be called.
+    n = len(_load_mini_scenario(viewer))
     calls = _fake_steps(viewer, monkeypatch)
-    assert viewer._on_solve_full(None) == \
-        "solve_by_frame; fix_flip; rigid_refit; filter_all"
-    assert calls == list(_PIPELINE)
+    summary = viewer._on_solve_full(None)
+    assert calls == []
+    assert summary.startswith(f"solved {n}/{n}")
+    assert "filtered" in summary
     assert viewer._status.get_text().endswith(
-        "[solve full: solve_by_frame; fix_flip; rigid_refit; filter_all]")
+        f"[solve full (real-time): {summary}]")
 
 
-def test_solve_full_stops_at_the_first_failed_step(viewer, monkeypatch):
+def test_solve_full_surfaces_a_tracker_error(viewer, monkeypatch):
     _load_mini_scenario(viewer)
-    calls = _fake_steps(viewer, monkeypatch, fail="_on_fix_flip")
-    viewer._status.set_text("fix flip failed: boom")
+
+    def boom(*a, **k):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(viewer_mod.op, "OnlineTracker", boom)
     assert viewer._on_solve_full(None) is None
-    assert calls == ["_on_solve_by_frame", "_on_fix_flip"]
-    assert viewer._status.get_text() == "fix flip failed: boom"   # kept
+    assert viewer._status.get_text().startswith("solve full failed:")
 
 
 def test_solve_full_equals_pressing_the_four_buttons(viewer):
+    # The regression guarantee: the single online pass yields exactly the state
+    # that pressing Solve by Frame -> Fix Flip -> Rigid Refit -> Filter All does.
     import json
     docs = _load_mini_scenario(viewer)
     n = len(docs)
@@ -540,10 +547,11 @@ def test_solve_full_equals_pressing_the_four_buttons(viewer):
             sort_keys=True) for d in docs]
 
     summary = viewer._on_solve_full(None)
-    assert summary.startswith(f"solved {n}/{n}; flip fix: ")
-    assert "; rigid refit: " in summary
+    assert summary.startswith(f"solved {n}/{n}; flip ")
+    assert "; refit " in summary
     assert summary.split("; ")[-1].startswith(f"filtered {n}/{n}")
-    assert viewer._status.get_text().endswith(f"[solve full: {summary}]")
+    assert viewer._status.get_text().endswith(
+        f"[solve full (real-time): {summary}]")
     assert viewer._scenario["filtered"] is True
     assert {"flip_fix_run", "rigid_refit_run"} <= set(viewer._scenario)
     assert viewer._save_all_enabled
