@@ -313,3 +313,32 @@ def test_on_outlier_prob_sets_rate_and_resamples(viewer):
     assert viewer.outlier_prob == 0.05
     viewer._on_outlier_prob("0")
     assert viewer.outlier_prob == 0.0
+
+
+def _red_x(ax):
+    return [l for l in ax.get_lines()
+            if l.get_marker() == "x" and l.get_markeredgecolor() == "#d62728"]
+
+
+def test_injected_outliers_marked_with_red_x_in_2d_view(viewer):
+    s = viewer.noise_sigma["2D"]
+    viewer.outlier_prob = 1.0                  # all four keypoints
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
+    viewer._auto_show_variant("Noisy_GT")
+    viewer._on_view("2D")
+    assert len(_red_x(viewer.ax)) == len(viewer._injected_outliers_2d()) == 4
+
+
+def test_no_red_x_when_no_outliers(viewer):
+    s = viewer.noise_sigma["2D"]
+    viewer.outlier_prob = 0.0
+    viewer._sample_noisy_doc(viewer.doc, "2D", s, frame=0)
+    viewer._auto_show_variant("Noisy_GT")
+    viewer._on_view("2D")
+    assert _red_x(viewer.ax) == []
+
+
+def test_on_outlier_prob_autoshows_noisy_gt(viewer):
+    # Turning the probability on reveals Noisy_GT so the marks are visible at once.
+    viewer._on_outlier_prob("0.25")
+    assert any(viewer._is_visible(el, "2D", "Noisy_GT") for el in KEYPOINTS)

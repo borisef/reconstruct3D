@@ -2651,6 +2651,8 @@ class AircraftViewer:
         for i, d in enumerate(docs):
             self._sample_noisy_doc(d, "2D", s, frame=i)
         self._set_save_all_enabled(False)      # re-sampled inputs invalidate solves
+        if self.outlier_prob > 0.0:
+            self._auto_show_variant("Noisy_GT")   # so the red X is visible at once
         scope = " (all frames)" if self._scenario else ""
         self._status.set_text(
             self._status_text() + f"  [outliers p={label}{scope}]")
@@ -2700,7 +2702,11 @@ class AircraftViewer:
             # Gross outliers: a SECOND, independent pass (own RNG stream) so the
             # Gaussian noise above is identical whether or not outliers are on.
             # With probability outlier_prob a keypoint is moved to GT +
-            # U(OUTLIER_SIGMA_RANGE)*s in a random direction -- a true outlier.
+            # U(OUTLIER_SIGMA_RANGE)*s in a random direction -- a true outlier. The
+            # injected keypoints are recorded in doc["Outlier_2D"] (2D element
+            # names) so the 2D views can mark them with a red X; the list is reset
+            # every re-sample, so dropping the probability to 0 clears the marks.
+            outliers = []
             if self.outlier_prob > 0.0 and s > 0.0:
                 orng = self._noise_rng("2D-outlier", s, frame)
                 for el in KEYPOINTS:
@@ -2713,6 +2719,8 @@ class AircraftViewer:
                         off = mag * np.array([np.cos(ang), np.sin(ang)])
                         doc["Coordinates_2D"][ELEMENT_2D[el]]["Noisy_GT"] = \
                             aio.vec2(np.array([e["u"], e["v"]]) + off)
+                        outliers.append(ELEMENT_2D[el])
+            doc["Outlier_2D"] = outliers
         elif target == "Velocity":
             e = doc["Velocity_vector_3D"]["GT"]
             if e is not None:
@@ -2923,6 +2931,14 @@ class AircraftViewer:
                         markerfacecolor=(color if style["filled"] else "none"),
                         markeredgewidth=1.6, zorder=3)
 
+        # Red X over injected gross-outlier keypoints (Outliers prob), on their
+        # Noisy_GT pixel -- shown immediately, no solve needed.
+        for el in self._injected_outliers_2d():
+            if self._is_visible(el, "2D", "Noisy_GT"):
+                p = self.point2d(el, "Noisy_GT")
+                if p is not None:
+                    self._draw_outlier_x(self.ax, p)
+
         self._draw_segment_arrow(["P1_tail", "P2_nose"], BODY_ARROW)
         self._draw_segment_arrow(["P3_left_wing", "P4_right_wing"], WING_ARROW)
         self._draw_fin_2d()
@@ -2930,6 +2946,18 @@ class AircraftViewer:
         self._draw_weights_2d(self.ax)
         if self.show_legends:
             self._draw_legends()
+
+    def _injected_outliers_2d(self):
+        """Keypoint element names whose Noisy_GT was made a gross outlier (see the
+        Outliers-prob control / _sample_noisy_doc). Empty when none/off."""
+        names = set(self.doc.get("Outlier_2D") or [])
+        return [el for el in KEYPOINTS if ELEMENT_2D[el] in names]
+
+    @staticmethod
+    def _draw_outlier_x(ax, p):
+        """A bold red X marking an outlier keypoint at pixel ``p``."""
+        ax.plot(p[0], p[1], linestyle="none", marker="x", markersize=16,
+                markeredgecolor="#d62728", markeredgewidth=2.6, zorder=6)
 
     def _draw_segment_arrow(self, elements, color):
         v = self._priority_variant_2d(elements)
@@ -3100,24 +3128,28 @@ class AircraftViewer:
                 ax.plot([ref[0], p[0]], [ref[1], p[1]], color=SCN_COMPUTED,
                         lw=0.8, linestyle=":", zorder=1)
 
-        # Mark a flagged outlier keypoint (any outlier_mode but 'off' sets
-        # outlier_idx once a frame is inconsistent) with a red X over its measured
-        # pixel, so the view shows WHICH detection was judged bad.
+        # Red X over outlier keypoints on their measured pixel: the INJECTED gross
+        # outliers (Outliers prob), and the solver's best-guess outlier_idx (set by
+        # any outlier_mode but 'off' once a frame is inconsistent).
+        def _measured(el):
+            q = self.point2d(el, src)
+            return q if q is not None else self.point2d(el, "GT")
+
+        for el in self._injected_outliers_2d():
+            q = _measured(el)
+            if q is not None:
+                self._draw_outlier_x(ax, q)
+
         rej = self.doc.get("Rejection")
         oidx = None if not rej else rej.get("outlier_idx")
         if oidx is not None and 0 <= oidx < len(KEYPOINTS):
-            el = KEYPOINTS[oidx]
-            q = self.point2d(el, src)
-            if q is None:
-                q = self.point2d(el, "GT")
+            q = _measured(KEYPOINTS[oidx])
             if q is not None:
-                ax.plot(q[0], q[1], linestyle="none", marker="x",
-                        markersize=16, markeredgecolor="#d62728",
-                        markeredgewidth=2.6, zorder=5)
+                self._draw_outlier_x(ax, q)
                 ax.annotate("outlier", xy=(q[0], q[1]),
                             xytext=(8, -8), textcoords="offset points",
                             color="#d62728", fontsize=8, fontweight="bold",
-                            zorder=5)
+                            zorder=6)
 
         err = self._results2d_error_text()
         if err is not None:
