@@ -63,10 +63,12 @@ REJECTION. The primary output is `reject` plus `reasons` and `usable`. Reason co
                        flagged not usable instead of rejecting the frame.
     NO_REDUNDANCY      dof == 0: solvable, but the cost is identically zero so the
                        consistency check cannot run
-    OUTLIER_SUSPECTED  (outlier_mode='flag') the frame is inconsistent and `outlier_idx`
-                       holds the best-guess bad keypoint. The frame stays HARD-rejected --
-                       the guess is not reliable enough to act on from one frame (see
-                       OUTLIER_MODES); it is meant for a cross-frame consumer to repair.
+    OUTLIER_SUSPECTED  (outlier_mode='flag') a gross outlier was detected (a keypoint
+                       residual over outlier_sigma, or FIT_INCONSISTENT) and `outlier_idx`
+                       holds the best-guess bad keypoint. The frame's reject state is left
+                       as the fit found it -- the guess is not reliable enough to act on
+                       from one frame (see OUTLIER_MODES); it is meant for a cross-frame
+                       consumer to repair, or just to surface the suspect in the UI.
     OUTLIER_ROBUST     (outlier_mode='robust') an inconsistent frame was re-solved with a
                        robust (soft_l1) loss that down-weighted the outlier, and the result
                        is now consistent. The point is softened, not dropped.
@@ -143,7 +145,12 @@ _BOUND_TOL = 1e-4   # distance from a bound at which it counts as active
 
 RANGE_REFERENCES = ("body_center", "wing_center")
 
-# How a single gross-outlier keypoint is handled once a frame trips FIT_INCONSISTENT.
+# How a single gross-outlier keypoint is handled. Detection triggers when the
+# largest per-keypoint reprojection residual exceeds outlier_sigma OR the frame
+# trips FIT_INCONSISTENT -- keying on the per-point residual too matters, because a
+# robust loss (huber/soft_l1) or a very strict p_value can keep the global chi-square
+# from ever firing even with a gross outlier present (and under a robust loss the
+# outlier's residual stays large, so the residual trigger catches it).
 # A >5 sigma keypoint can be DETECTED from one frame but not reliably LOCALISED: the
 # cross model has only 2 DOF of redundancy, so dropping any one point leaves an exactly
 # determined system (every "which point is bad" hypothesis refits with cost ~0) and the
@@ -507,15 +514,20 @@ def solve_joint(kp_px, V, D, f, cx, cy,
 
     # ---- outlier stage (see OUTLIER_MODES) ----------------------------------
     # A single keypoint off by many sigma (occlusion, a mislabelled or second-
-    # aircraft point) corrupts the whole fit and trips FIT_INCONSISTENT. What to do
-    # then is set by `outlier_mode`; the frame is only ever touched once it is
-    # already rejected for inconsistency, so clean frames are never altered.
+    # aircraft point) is flagged when EITHER its own reprojection residual exceeds
+    # outlier_sigma OR the frame trips FIT_INCONSISTENT. Keying on the per-point
+    # residual matters: a robust loss (huber/soft_l1) or a very strict p_value can
+    # keep the global chi-square from ever firing even with a 50 px outlier present
+    # -- and under a robust loss the outlier's residual stays large (the fit does
+    # not chase it), so the per-point trigger catches exactly those cases. What
+    # happens next is set by `outlier_mode`. Note: on a degenerate view an outlier
+    # along an unobservable direction (short body -> L1, broadside -> L2/roll) is
+    # absorbed with a small residual and cannot be seen from one frame.
     res = _fit_and_verdict(w)
-    if outlier_mode != 'off' and 'FIT_INCONSISTENT' in res['hard_reasons']:
-        # best-guess culprit: the largest full-fit reprojection residual. This is
-        # NOT reliable on its own (see OUTLIER_MODES), so 'flag' only reports it and
-        # 'drop' additionally requires it to clear outlier_sigma.
-        k = int(np.argmax(res['reproj_resid']))
+    k = int(np.argmax(res['reproj_resid']))     # best-guess culprit (see OUTLIER_MODES)
+    triggered = (res['reproj_resid'][k] > outlier_sigma
+                 or 'FIT_INCONSISTENT' in res['hard_reasons'])
+    if outlier_mode != 'off' and triggered:
         res['outlier_idx'] = k
 
         if outlier_mode == 'flag':

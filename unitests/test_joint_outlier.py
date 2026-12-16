@@ -139,3 +139,22 @@ def test_drop_removes_at_most_one_point():
     if "KEYPOINT_OUTLIER" in res["reasons"]:
         assert res["dof"] == 0
         assert "NO_REDUNDANCY" in res["soft_reasons"]      # low-confidence marker
+
+
+def test_detects_via_residual_when_chi2_disabled():
+    # A robust loss keeps a gross outlier's residual large; detection must fire on
+    # that residual even when the chi-square test can never trip (huber loss +
+    # p_value ~ 0), i.e. not solely on FIT_INCONSISTENT.
+    kp, V = _nose_outlier()
+    res = _solve(kp, V, outlier_mode="flag", loss="huber", f_scale=5.0,
+                 p_value=1e-300)
+    assert "FIT_INCONSISTENT" not in res["reasons"]        # chi-square disabled
+    assert res["outlier_idx"] == 1                          # caught by the residual
+    assert "OUTLIER_SUSPECTED" in res["soft_reasons"]
+
+
+def test_no_residual_trigger_on_clean_frame_under_robust_loss():
+    kp, V = _frame()
+    res = _solve(kp, V, outlier_mode="flag", loss="huber", f_scale=5.0,
+                 p_value=1e-300)
+    assert res["outlier_idx"] is None
