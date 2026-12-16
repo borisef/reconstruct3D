@@ -135,3 +135,31 @@ def test_load_resets_source(viewer):
     viewer._on_load(None)
     assert viewer._last_solve_source is None
     assert viewer._results2d_error_text() is None
+
+
+# ── outlier marker (red X) ────────────────────────────────────────────────────
+
+def _red_x(ax):
+    return [l for l in ax.get_lines()
+            if l.get_marker() == "x" and l.get_markeredgecolor() == "#d62728"]
+
+def test_outlier_marker_drawn_at_flagged_keypoint(viewer):
+    # A Rejection carrying outlier_idx marks that keypoint with a red X over its
+    # measured (solve-source) pixel, plus an "outlier" label.
+    _solve(viewer, noisy=True)
+    rej = dict(viewer.doc["Rejection"] or {}, outlier_idx=2)   # p3_left_wing
+    viewer.doc["Rejection"] = rej
+    viewer._on_view("2D results")
+    xs = _red_x(viewer.ax)
+    assert len(xs) == 1
+    assert any(t.get_text() == "outlier" for t in viewer.ax.texts)
+    q = viewer.point2d(KEYPOINTS[2], viewer._last_solve_source or "GT")
+    assert xs[0].get_xdata()[0] == pytest.approx(q[0])
+    assert xs[0].get_ydata()[0] == pytest.approx(q[1])
+
+def test_no_outlier_marker_when_idx_none(viewer):
+    _solve(viewer, noisy=True)
+    rej = dict(viewer.doc["Rejection"] or {}, outlier_idx=None)
+    viewer.doc["Rejection"] = rej
+    viewer._on_view("2D results")
+    assert _red_x(viewer.ax) == []

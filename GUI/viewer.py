@@ -3015,6 +3015,25 @@ class AircraftViewer:
                 ax.plot([ref[0], p[0]], [ref[1], p[1]], color=SCN_COMPUTED,
                         lw=0.8, linestyle=":", zorder=1)
 
+        # Mark a flagged outlier keypoint (any outlier_mode but 'off' sets
+        # outlier_idx once a frame is inconsistent) with a red X over its measured
+        # pixel, so the view shows WHICH detection was judged bad.
+        rej = self.doc.get("Rejection")
+        oidx = None if not rej else rej.get("outlier_idx")
+        if oidx is not None and 0 <= oidx < len(KEYPOINTS):
+            el = KEYPOINTS[oidx]
+            q = self.point2d(el, src)
+            if q is None:
+                q = self.point2d(el, "GT")
+            if q is not None:
+                ax.plot(q[0], q[1], linestyle="none", marker="x",
+                        markersize=16, markeredgecolor="#d62728",
+                        markeredgewidth=2.6, zorder=5)
+                ax.annotate("outlier", xy=(q[0], q[1]),
+                            xytext=(8, -8), textcoords="offset points",
+                            color="#d62728", fontsize=8, fontweight="bold",
+                            zorder=5)
+
         err = self._results2d_error_text()
         if err is not None:
             ax.text(0.01, 0.02, err, transform=ax.transAxes, va="bottom",
