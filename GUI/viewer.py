@@ -2385,6 +2385,12 @@ class AircraftViewer:
         if cleared:
             lines.append("Cleared      " + ", ".join(cleared)
                          + " (rigid refit)")
+        oidx = rej.get("outlier_idx")
+        if oidx is not None:
+            name = aio.KEYPOINTS_2D[oidx] if 0 <= oidx < len(aio.KEYPOINTS_2D) \
+                else f"p{oidx + 1}"
+            what = "dropped" if "KEYPOINT_OUTLIER" in reasons else "suspected"
+            lines.append(f"Outlier      {name} {what}")
         usable = rej.get("usable") or {}
         if usable:
             ok = [k for k, v in usable.items() if v]
@@ -2481,6 +2487,7 @@ class AircraftViewer:
             ("sigma_V_deg", "Velocity noise sigma_V [deg]"),
             ("ratio_max", "Max L1/L2 ratio k (blank=off)"),
             ("f_scale", "Robust loss f_scale [sigma]"),
+            ("outlier_sigma", "Outlier drop sigma"),
             ("alpha_min", "alpha min"),
             ("alpha_max", "alpha max"),
             ("L1_min", "L1 min [m] (blank=off)"),
@@ -2514,11 +2521,22 @@ class AircraftViewer:
         loss.grid(row=rloss, column=1, sticky="w", pady=(4, 0))
         loss.set(cur["loss"])
 
+        # How a single gross-outlier keypoint is handled once a frame is rejected
+        # as inconsistent: off / flag (report + keep rejected) / robust / drop
+        # (experimental single-frame salvage). See joint_solver.OUTLIER_MODES.
+        ttk.Label(jf, text="Outlier mode") \
+            .grid(row=rloss + 1, column=0, sticky="w", pady=(4, 0))
+        omode = ttk.Combobox(jf, state="readonly",
+                             values=algo.OUTLIER_MODE_OPTIONS, width=10)
+        omode.grid(row=rloss + 1, column=1, sticky="w", pady=(4, 0))
+        omode.set(cur.get("outlier_mode", "flag"))
+
         result = {}
 
         def _ok():
             params = {"input_noisy": bool(noisy.get()),
                       "use_stabilizer_filter": bool(stabilize.get()),
+                      "outlier_mode": omode.get(),
                       "head_tail_solution": combo.get(),
                       "velocity_source": vel.get(),
                       "range_reference": rref.get(),

@@ -70,7 +70,7 @@ DEFAULT_OUTPUT = os.path.join(HERE, "outputs", "aircraft_output.json")
 _DOCS = os.path.join(HERE, "docs")
 if _DOCS not in sys.path:
     sys.path.insert(0, _DOCS)
-from joint_solver import solve_joint  # noqa: E402
+from joint_solver import solve_joint, OUTLIER_MODES  # noqa: E402
 
 HEAD_TAIL_OPTIONS = ["#1", "#2", "Average", "Joint with wings",
                      "joint constrained"]
@@ -86,6 +86,8 @@ RANGE_REFERENCE_OPTIONS = ["auto"] + list(ru.RANGE_REFERENCES)
 # Robust scipy loss applied to the reprojection residuals of "joint
 # constrained" (see docs/joint_solver.py / paper Part III).
 LOSS_OPTIONS = ["linear", "soft_l1", "huber"]
+# How a single gross-outlier keypoint is handled (joint_solver.OUTLIER_MODES).
+OUTLIER_MODE_OPTIONS = list(OUTLIER_MODES)
 
 # Joint-solution measurement weights. Only the ratio sigma_px/sigma_V_deg
 # matters for the estimate; both joint solvers ("Joint with wings" and "joint
@@ -124,6 +126,15 @@ DEFAULT_ALGO_PARAMS = {
     # --- "joint constrained" only: robustness ----------------------------
     "loss": "linear",                 # see LOSS_OPTIONS
     "f_scale": 3.0,                   # soft threshold of the robust loss [sigma]
+    # How a single gross-outlier keypoint (one point off by >>noise) is handled
+    # once a frame is rejected as inconsistent. A >5 sigma point can be DETECTED
+    # but not reliably LOCALISED from one frame (the cross model has only 2 DOF of
+    # redundancy), so the default 'flag' only reports a best-guess outlier_idx and
+    # keeps the frame rejected -- the multi-frame pipeline then fills it. See
+    # joint_solver.OUTLIER_MODES: 'off' / 'flag' / 'robust' / 'drop' ('drop' is
+    # the experimental single-frame salvage, weight-to-0 + refit).
+    "outlier_mode": "flag",           # see OUTLIER_MODES
+    "outlier_sigma": 5.0,             # ('drop') drop a keypoint past this many sigma
     # --- "joint constrained" only: rejection thresholds / gates ----------
     # p_value=1e-5 makes the chi-square fit test reject only GROSS
     # inconsistencies (bad keypoint, swapped labels, velocity off the body).
@@ -154,7 +165,7 @@ DEFAULT_WEIGHT_PARAMS = {
 # Parameters coerced to a float (must always be present / non-blank).
 _REQUIRED_FLOAT_PARAMS = (
     "sigma_px", "sigma_V_deg", "alpha_min", "alpha_max", "f_scale",
-    "p_value", "cond_max", "gate_px", "gate_angle_min_deg",
+    "outlier_sigma", "p_value", "cond_max", "gate_px", "gate_angle_min_deg",
     "gate_angle_max_deg", "gate_sigma_alpha", "plausible_L_min",
     "plausible_L_max")
 # Parameters coerced to a float OR None (blank disables the bound).
@@ -190,6 +201,9 @@ def algo_params(doc=None, override=None):
     if p["range_reference"] not in RANGE_REFERENCE_OPTIONS:
         raise ValueError(f"range_reference must be one of "
                          f"{RANGE_REFERENCE_OPTIONS}, got {p['range_reference']!r}")
+    if p["outlier_mode"] not in OUTLIER_MODE_OPTIONS:
+        raise ValueError(f"outlier_mode must be one of "
+                         f"{OUTLIER_MODE_OPTIONS}, got {p['outlier_mode']!r}")
     p["input_noisy"] = bool(p["input_noisy"])
     p["use_stabilizer_filter"] = bool(p["use_stabilizer_filter"])
     try:
@@ -223,6 +237,7 @@ def rejection_block(res):
         "hard_reasons": list(res["hard_reasons"]),
         "soft_reasons": list(res["soft_reasons"]),
         "usable": {k: bool(v) for k, v in res["usable"].items()},
+        "outlier_idx": None if res.get("outlier_idx") is None else int(res["outlier_idx"]),
         "view_angle_deg": _f(res.get("view_angle_deg")),
         "cost": _f(res.get("cost")),
         "dof": None if res.get("dof") is None else int(res["dof"]),
@@ -421,6 +436,7 @@ def solve_document(doc, params=None, weights=None):
             L2_range=_range_or_none(p["L2_min"], p["L2_max"]),
             alpha_range=(p["alpha_min"], p["alpha_max"]),
             loss=p["loss"], f_scale=p["f_scale"],
+            outlier_mode=p["outlier_mode"], outlier_sigma=p["outlier_sigma"],
             p_value=p["p_value"], cond_max=p["cond_max"],
             plausible_L=(p["plausible_L_min"], p["plausible_L_max"]),
             gate_px=p["gate_px"],

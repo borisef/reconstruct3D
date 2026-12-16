@@ -63,6 +63,19 @@ REJECTION. The primary output is `reject` plus `reasons` and `usable`. Reason co
                        flagged not usable instead of rejecting the frame.
     NO_REDUNDANCY      dof == 0: solvable, but the cost is identically zero so the
                        consistency check cannot run
+    OUTLIER_SUSPECTED  (outlier_mode='flag') the frame is inconsistent and `outlier_idx`
+                       holds the best-guess bad keypoint. The frame stays HARD-rejected --
+                       the guess is not reliable enough to act on from one frame (see
+                       OUTLIER_MODES); it is meant for a cross-frame consumer to repair.
+    OUTLIER_ROBUST     (outlier_mode='robust') an inconsistent frame was re-solved with a
+                       robust (soft_l1) loss that down-weighted the outlier, and the result
+                       is now consistent. The point is softened, not dropped.
+    KEYPOINT_OUTLIER   (outlier_mode='drop') a single gross-outlier keypoint was dropped
+                       (weight set to 0) and the pose refit on the other three points + the
+                       velocity. The dropped index is in `outlier_idx`; the refit carries
+                       NO_REDUNDANCY (dof 0), so its outputs rest on three points, not four.
+                       Only ever fires for ONE point -- a frame needing two drops stays
+                       rejected. EXPERIMENTAL: identification is unreliable from one frame
 
 WHAT NO CHECK CAN CATCH. If the detector swaps the LEFT and RIGHT wingtip labels, the
 result is an exact 180 deg roll error with a perfectly normal cost. This is a true
@@ -79,6 +92,9 @@ Returned dict:
     axis_dot, cost_threshold    the numbers behind BODY_AXIS_FLIPPED and FIT_INCONSISTENT
     L1, L2, alpha, R, t, rvec   the estimate
     P                           (4,3) the 3D keypoints, same order as the input
+    reproj_resid                (4,) per-keypoint reprojection residual in units of sigma,
+                                unweighted; the outlier stage keys on its largest entry
+    outlier_idx                 index of the keypoint dropped as an outlier, or None
     sigma_L1, sigma_L2          1-sigma from (J^T J)^-1; meaningless if at_bound
     sigma_alpha                 closed form sqrt(2)*sigma_px/body_px, weight-corrected
     cost                        final weighted cost; compare against dof
@@ -126,6 +142,24 @@ _BOUND_TOL = 1e-4   # distance from a bound at which it counts as active
 
 
 RANGE_REFERENCES = ("body_center", "wing_center")
+
+# How a single gross-outlier keypoint is handled once a frame trips FIT_INCONSISTENT.
+# A >5 sigma keypoint can be DETECTED from one frame but not reliably LOCALISED: the
+# cross model has only 2 DOF of redundancy, so dropping any one point leaves an exactly
+# determined system (every "which point is bad" hypothesis refits with cost ~0) and the
+# left/right wingtips are near-symmetric. Over ~560 synthetic single-outlier frames the
+# best single-frame identifier still mislabelled the culprit ~40% of the time it was
+# confident, so 'drop' can emit a confidently wrong pose -- it is opt-in, not the default.
+#   'off'    no outlier handling (legacy behaviour)
+#   'flag'   detect + report a best-guess `outlier_idx` with an OUTLIER_SUSPECTED soft
+#            reason, but KEEP the hard reject. The reliable repair is cross-frame, so the
+#            multi-frame pipeline consumes this flag and fills the frame from neighbours.
+#   'robust' on inconsistency, re-solve with a soft_l1 loss (down-weight, do NOT drop);
+#            accept if it becomes consistent. No hard identification needed.
+#   'drop'   single-frame salvage: drop the best-guess keypoint (weight set to an exact 0,
+#            not the min_weight floor), refit on the other 3 + velocity, accept if no
+#            longer hard-rejected. EXPERIMENTAL -- see the ~40% caveat above.
+OUTLIER_MODES = ("off", "flag", "robust", "drop")
 
 
 def _local_points(L1, L2, alpha, range_reference="body_center"):
@@ -196,6 +230,7 @@ def solve_joint(kp_px, V, D, f, cx, cy,
                 scores=None, score_power=1.0, score_mode='absolute', min_weight=1e-3,
                 ratio_max=3.0, L1_range=None, L2_range=None, alpha_range=(0.0, 1.0),
                 loss='linear', f_scale=3.0,
+                outlier_mode='flag', outlier_sigma=5.0,
                 p_value=1e-3, cond_max=1e7, plausible_L=(0.5, 200.0),
                 gate_px=120.0, gate_angle_deg=(8.0, 80.0), gate_sigma_alpha=0.05,
                 range_reference="body_center"):
@@ -254,6 +289,17 @@ def solve_joint(kp_px, V, D, f, cx, cy,
                   correct scores rather than replacing them, and it invalidates the
                   (J^T J)^-1 covariance, so sigma_L1/sigma_L2 become indicative only.
       f_scale     soft threshold of that loss, in units of sigma.
+      outlier_mode
+                  how a single gross-outlier keypoint is handled once a frame trips
+                  FIT_INCONSISTENT -- one of OUTLIER_MODES: 'off', 'flag' (default),
+                  'robust', 'drop'. See the OUTLIER_MODES comment for the full semantics
+                  and the reliability caveat: a >5 sigma keypoint can be detected but not
+                  reliably localised from one frame, so 'drop' is experimental and 'flag'
+                  (report + keep rejected, let a cross-frame consumer repair it) is the
+                  safe default. All modes set `outlier_idx` on an inconsistent frame.
+      outlier_sigma
+                  (mode 'drop' only) how many sigma the suspect keypoint's reprojection
+                  residual must exceed before it is dropped and the pose refit. Default 5.
 
     Gates
       gate_px, gate_angle_deg, gate_sigma_alpha  thresholds behind the observability
@@ -285,6 +331,8 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         raise ValueError("kp_px contains non-finite values")
     if range_reference not in RANGE_REFERENCES:
         raise ValueError(f"range_reference must be one of {RANGE_REFERENCES}, got {range_reference!r}")
+    if outlier_mode not in OUTLIER_MODES:
+        raise ValueError(f"outlier_mode must be one of {OUTLIER_MODES}, got {outlier_mode!r}")
 
     uv = np.c_[(kp[:, 0]-cx)/f, (kp[:, 1]-cy)/f]
     s_uv, s_V = sigma_px/f, np.deg2rad(sigma_V_deg)
@@ -329,117 +377,184 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         raise ValueError("the requested bounds are mutually inconsistent")
     th0 = np.clip(th0, lo + 1e-9, hi - 1e-9)
 
-    # ---- solve ----
-    sol = least_squares(_residuals, th0, method='trf', bounds=(lo, hi), x_scale='jac',
-                        loss=loss, f_scale=f_scale,
-                        args=(uv, Vhat, D, s_uv, s_V, w, range_reference))
-    R, t_ref, L1, L2, alpha = _unpack(sol.x, D)
-    P = _local_points(L1, L2, alpha, range_reference) @ R.T + t_ref
-    t = 0.5*(P[0] + P[1])                                # body centre (reported as before)
+    # ---- fit + verdict for a given weight vector --------------------------
+    # Factored out so the outlier stage below can re-solve with one keypoint's
+    # weight set to exactly 0 (fully removed, not merely floored at min_weight).
+    def _fit_and_verdict(w, loss=loss, f_scale=f_scale, cond_max=cond_max):
+        # ---- solve ----
+        sol = least_squares(_residuals, th0, method='trf', bounds=(lo, hi), x_scale='jac',
+                            loss=loss, f_scale=f_scale,
+                            args=(uv, Vhat, D, s_uv, s_V, w, range_reference))
+        R, t_ref, L1, L2, alpha = _unpack(sol.x, D)
+        P = _local_points(L1, L2, alpha, range_reference) @ R.T + t_ref
+        t = 0.5*(P[0] + P[1])                                # body centre (reported as before)
+        # per-point reprojection residual in units of sigma, UNWEIGHTED so a gross
+        # outlier shows regardless of its score; this is what KEYPOINT_OUTLIER keys on.
+        reproj_resid = np.linalg.norm(P[:, :2]/P[:, 2:3] - uv, axis=1) / s_uv
 
-    # ---- which bounds ended up active ----
-    def _active(i):
-        return bool((np.isfinite(lo[i]) and sol.x[i] - lo[i] < _BOUND_TOL) or
-                    (np.isfinite(hi[i]) and hi[i] - sol.x[i] < _BOUND_TOL))
-    size_at_bound, ratio_at_bound, alpha_at_bound = _active(5), _active(6), _active(7)
-    at_bound = size_at_bound or ratio_at_bound or alpha_at_bound
-    n_active = sum(_active(i) for i in range(8))
+        # ---- which bounds ended up active ----
+        def _active(i):
+            return bool((np.isfinite(lo[i]) and sol.x[i] - lo[i] < _BOUND_TOL) or
+                        (np.isfinite(hi[i]) and hi[i] - sol.x[i] < _BOUND_TOL))
+        size_at_bound, ratio_at_bound, alpha_at_bound = _active(5), _active(6), _active(7)
+        at_bound = size_at_bound or ratio_at_bound or alpha_at_bound
+        n_active = sum(_active(i) for i in range(8))
 
-    # ---- degrees of freedom: cost should come out near this if the model is right ----
-    dof = int(2*np.sum(w > _W_COUNT) + 2 - (8 - n_active))
+        # ---- degrees of freedom: cost should come out near this if the model is right ----
+        dof = int(2*np.sum(w > _W_COUNT) + 2 - (8 - n_active))
 
-    # ---- conditioning ----
-    sv = np.linalg.svd(sol.jac, compute_uv=False)
-    jac_cond = float(sv[0]/sv[-1]) if sv[-1] > 0 else np.inf
+        # ---- conditioning ----
+        # Skip all-zero residual rows: a dropped (w=0) keypoint zeroes its two
+        # reprojection rows, which would otherwise drive a spurious cond(J) -> inf.
+        # With floored weights no row is zero, so this is a no-op for normal fits.
+        Jnz = sol.jac[np.abs(sol.jac).sum(axis=1) > 0]
+        sv = np.linalg.svd(Jnz, compute_uv=False) if Jnz.size else np.array([0.0])
+        jac_cond = float(sv[0]/sv[-1]) if sv[-1] > 0 else np.inf
 
-    # ---- uncertainty; only meaningful with no active bound and a linear loss ----
-    try:
-        C = np.linalg.inv(sol.jac.T @ sol.jac)
-        sL1 = float(L1*np.sqrt(abs(C[5, 5])))
-        sL2 = float(L2*np.sqrt(abs(C[5, 5] + C[6, 6] - 2*C[5, 6])))
-    except np.linalg.LinAlgError:
-        sL1 = sL2 = np.inf
+        # ---- uncertainty; only meaningful with no active bound and a linear loss ----
+        try:
+            C = np.linalg.inv(sol.jac.T @ sol.jac)
+            sL1 = float(L1*np.sqrt(abs(C[5, 5])))
+            sL2 = float(L2*np.sqrt(abs(C[5, 5] + C[6, 6] - 2*C[5, 6])))
+        except np.linalg.LinAlgError:
+            sL1 = sL2 = np.inf
 
-    # ---- gates ----
-    body_px = float(f*np.linalg.norm(uv[1]-uv[0]))
-    wing_px = float(f*np.linalg.norm(uv[3]-uv[2]))
-    view = float(np.degrees(np.arccos(np.clip(abs(Vhat @ (t/np.linalg.norm(t))), 0, 1))))
-    # alpha is a ratio along the PROJECTED body, so its accuracy is set by the body's 2D
-    # length in units of keypoint noise. Matches Monte-Carlo rms to ~25% for
-    # body_px/sigma_px from 4 to 870. The weight term widens it for down-weighted ends.
-    w_body = float(np.sqrt(0.5*(w[0]**-2 + w[1]**-2)))
-    sigma_alpha = float(np.sqrt(2.0)*sigma_px*w_body/body_px) if body_px > 0 else np.inf
+        # ---- gates ----
+        body_px = float(f*np.linalg.norm(uv[1]-uv[0]))
+        wing_px = float(f*np.linalg.norm(uv[3]-uv[2]))
+        view = float(np.degrees(np.arccos(np.clip(abs(Vhat @ (t/np.linalg.norm(t))), 0, 1))))
+        # alpha is a ratio along the PROJECTED body, so its accuracy is set by the body's 2D
+        # length in units of keypoint noise. Matches Monte-Carlo rms to ~25% for
+        # body_px/sigma_px from 4 to 870. The weight term widens it for down-weighted ends;
+        # a dropped (w=0) tail or nose makes alpha unobservable, hence the guard.
+        w_body = (float(np.sqrt(0.5*(w[0]**-2 + w[1]**-2)))
+                  if w[0] > 0 and w[1] > 0 else np.inf)
+        sigma_alpha = float(np.sqrt(2.0)*sigma_px*w_body/body_px) if body_px > 0 else np.inf
 
-    L2_in_range = True if L2_range is None else bool(L2_range[0] - 1e-6 <= L2 <= L2_range[1] + 1e-6)
+        L2_in_range = True if L2_range is None else bool(L2_range[0] - 1e-6 <= L2 <= L2_range[1] + 1e-6)
 
-    # ================= verdict =================
-    # HARD reasons mean the solution is wrong or meaningless -> do not use it at all.
-    # SOFT reasons mean the fit is sound but some outputs are not observable in this view.
-    hard, soft = [], []
+        # ================= verdict =================
+        # HARD reasons mean the solution is wrong or meaningless -> do not use it at all.
+        # SOFT reasons mean the fit is sound but some outputs are not observable in this view.
+        hard, soft = [], []
 
-    if not (sol.success and np.isfinite(sol.x).all() and np.isfinite([L1, L2, alpha]).all()):
-        hard.append('SOLVER_FAILED')
-    # tail/nose labels swapped, or the solver settled on the anti-aligned branch: the
-    # cross-product velocity residual is zero for BOTH alignments, so this must be checked
-    # explicitly. 100% precision over the mixed population.
-    axis_dot = float(R[:, 1] @ Vhat)
-    if axis_dot <= 0:
-        hard.append('BODY_AXIS_FLIPPED')
-    if dof < 0:
-        hard.append('UNDERDETERMINED')
-    if size_at_bound or ratio_at_bound:
-        hard.append('BOUND_ACTIVE')          # report the value as a limit, never as a measurement
-    if not L2_in_range:
-        hard.append('L2_RANGE_NOT_MET')
-    if not (plausible_L[0] <= L1 <= plausible_L[1] and plausible_L[0] <= L2 <= plausible_L[1]
-            and -0.01 <= alpha <= 1.01):
-        hard.append('NONPHYSICAL')
-    # fit consistency: cost follows chi^2(dof) when the model and the noise levels are right
-    if dof > 0:
-        cost_threshold = float(_chi2.ppf(1.0 - p_value, dof))
-        if 2*sol.cost > cost_threshold:
-            hard.append('FIT_INCONSISTENT')  # bad keypoint, swapped labels, or V not along the body
-    else:
-        cost_threshold = np.inf
-        soft.append('NO_REDUNDANCY')         # dof == 0: cost is identically 0, nothing to check
-    if jac_cond > cond_max:
-        hard.append('ILL_CONDITIONED')
+        if not (sol.success and np.isfinite(sol.x).all() and np.isfinite([L1, L2, alpha]).all()):
+            hard.append('SOLVER_FAILED')
+        # tail/nose labels swapped, or the solver settled on the anti-aligned branch: the
+        # cross-product velocity residual is zero for BOTH alignments, so this must be checked
+        # explicitly. 100% precision over the mixed population.
+        axis_dot = float(R[:, 1] @ Vhat)
+        if axis_dot <= 0:
+            hard.append('BODY_AXIS_FLIPPED')
+        if dof < 0:
+            hard.append('UNDERDETERMINED')
+        if size_at_bound or ratio_at_bound:
+            hard.append('BOUND_ACTIVE')          # report the value as a limit, never as a measurement
+        if not L2_in_range:
+            hard.append('L2_RANGE_NOT_MET')
+        if not (plausible_L[0] <= L1 <= plausible_L[1] and plausible_L[0] <= L2 <= plausible_L[1]
+                and -0.01 <= alpha <= 1.01):
+            hard.append('NONPHYSICAL')
+        # fit consistency: cost follows chi^2(dof) when the model and the noise levels are right
+        if dof > 0:
+            cost_threshold = float(_chi2.ppf(1.0 - p_value, dof))
+            if 2*sol.cost > cost_threshold:
+                hard.append('FIT_INCONSISTENT')  # bad keypoint, swapped labels, or V not along the body
+        else:
+            cost_threshold = np.inf
+            soft.append('NO_REDUNDANCY')         # dof == 0: cost is identically 0, nothing to check
+        if jac_cond > cond_max:
+            hard.append('ILL_CONDITIONED')
 
-    # observability: which outputs this geometry actually supports
-    if body_px < gate_px or view < gate_angle_deg[0]:
-        soft.append('L1_UNOBSERVABLE')
-    if wing_px < gate_px or view > gate_angle_deg[1]:
-        soft.append('L2_UNOBSERVABLE')
-        soft.append('ROLL_UNOBSERVABLE')     # at broadside span and roll trade off against each other
-    if sigma_alpha >= gate_sigma_alpha:
-        soft.append('ALPHA_UNOBSERVABLE')
-    if alpha_at_bound:
-        soft.append('ALPHA_AT_BOUND')        # alpha (and so L1) is a limit, not a measurement
+        # observability: which outputs this geometry actually supports
+        if body_px < gate_px or view < gate_angle_deg[0]:
+            soft.append('L1_UNOBSERVABLE')
+        if wing_px < gate_px or view > gate_angle_deg[1]:
+            soft.append('L2_UNOBSERVABLE')
+            soft.append('ROLL_UNOBSERVABLE')     # at broadside span and roll trade off against each other
+        if sigma_alpha >= gate_sigma_alpha:
+            soft.append('ALPHA_UNOBSERVABLE')
+        if alpha_at_bound:
+            soft.append('ALPHA_AT_BOUND')        # alpha (and so L1) is a limit, not a measurement
 
-    reject = bool(hard)
-    usable = dict(
-        L1=not (reject or alpha_at_bound) and 'L1_UNOBSERVABLE' not in soft,
-        L2=not reject and 'L2_UNOBSERVABLE' not in soft,
-        alpha=not (reject or alpha_at_bound) and 'ALPHA_UNOBSERVABLE' not in soft,
-        rotation=not reject and 'ROLL_UNOBSERVABLE' not in soft,
-        position=not reject,
-    )
+        reject = bool(hard)
+        usable = dict(
+            L1=not (reject or alpha_at_bound) and 'L1_UNOBSERVABLE' not in soft,
+            L2=not reject and 'L2_UNOBSERVABLE' not in soft,
+            alpha=not (reject or alpha_at_bound) and 'ALPHA_UNOBSERVABLE' not in soft,
+            rotation=not reject and 'ROLL_UNOBSERVABLE' not in soft,
+            position=not reject,
+        )
 
-    return dict(
-        reject=reject, reasons=hard + soft, hard_reasons=hard, soft_reasons=soft,
-        usable=usable, axis_dot=axis_dot, cost_threshold=cost_threshold,
-        L1=L1, L2=L2, alpha=alpha, R=R, t=t, t_ref=t_ref, range_reference=range_reference,
-        rvec=Rot.from_matrix(R).as_rotvec(),
-        P=P,
-        sigma_L1=sL1, sigma_L2=sL2, sigma_alpha=sigma_alpha,
-        cost=float(2*sol.cost), dof=dof, success=bool(sol.success),
-        weights=w, n_eff_points=float(np.sum(w)),
-        jac_cond=jac_cond, rank_ok=bool(jac_cond < 1e8 and dof >= 0),
-        at_bound=at_bound, size_at_bound=size_at_bound,
-        ratio_at_bound=ratio_at_bound, alpha_at_bound=alpha_at_bound,
-        L2_in_range=L2_in_range,
-        view_angle_deg=view, body_px=body_px, wing_px=wing_px,
-        L1_reliable=bool(not (at_bound or body_px < gate_px or view < gate_angle_deg[0])),
-        L2_reliable=bool(not (at_bound or wing_px < gate_px or view > gate_angle_deg[1])),
-        alpha_reliable=bool(sigma_alpha < gate_sigma_alpha and not alpha_at_bound),
-    )
+        return dict(
+            reject=reject, reasons=hard + soft, hard_reasons=hard, soft_reasons=soft,
+            usable=usable, axis_dot=axis_dot, cost_threshold=cost_threshold,
+            L1=L1, L2=L2, alpha=alpha, R=R, t=t, t_ref=t_ref, range_reference=range_reference,
+            rvec=Rot.from_matrix(R).as_rotvec(),
+            P=P, reproj_resid=reproj_resid, outlier_idx=None,
+            sigma_L1=sL1, sigma_L2=sL2, sigma_alpha=sigma_alpha,
+            cost=float(2*sol.cost), dof=dof, success=bool(sol.success),
+            weights=w.copy(), n_eff_points=float(np.sum(w)),
+            jac_cond=jac_cond, rank_ok=bool(jac_cond < 1e8 and dof >= 0),
+            at_bound=at_bound, size_at_bound=size_at_bound,
+            ratio_at_bound=ratio_at_bound, alpha_at_bound=alpha_at_bound,
+            L2_in_range=L2_in_range,
+            view_angle_deg=view, body_px=body_px, wing_px=wing_px,
+            L1_reliable=bool(not (at_bound or body_px < gate_px or view < gate_angle_deg[0])),
+            L2_reliable=bool(not (at_bound or wing_px < gate_px or view > gate_angle_deg[1])),
+            alpha_reliable=bool(sigma_alpha < gate_sigma_alpha and not alpha_at_bound),
+        )
+
+    # ---- outlier stage (see OUTLIER_MODES) ----------------------------------
+    # A single keypoint off by many sigma (occlusion, a mislabelled or second-
+    # aircraft point) corrupts the whole fit and trips FIT_INCONSISTENT. What to do
+    # then is set by `outlier_mode`; the frame is only ever touched once it is
+    # already rejected for inconsistency, so clean frames are never altered.
+    res = _fit_and_verdict(w)
+    if outlier_mode != 'off' and 'FIT_INCONSISTENT' in res['hard_reasons']:
+        # best-guess culprit: the largest full-fit reprojection residual. This is
+        # NOT reliable on its own (see OUTLIER_MODES), so 'flag' only reports it and
+        # 'drop' additionally requires it to clear outlier_sigma.
+        k = int(np.argmax(res['reproj_resid']))
+        res['outlier_idx'] = k
+
+        if outlier_mode == 'flag':
+            # detection only: keep the hard reject, surface the suspect so a
+            # cross-frame consumer (the multi-frame pipeline) can act on it.
+            res['soft_reasons'].append('OUTLIER_SUSPECTED')
+            res['reasons'].append('OUTLIER_SUSPECTED')
+
+        elif outlier_mode == 'robust':
+            # soften (do NOT drop) with a robust loss and re-solve; accept if that
+            # removes the inconsistency. No hard identification is needed.
+            res2 = _fit_and_verdict(w, loss='soft_l1', f_scale=f_scale)
+            res2['outlier_idx'] = k
+            if not res2['reject']:
+                res2['soft_reasons'].append('OUTLIER_ROBUST')
+                res2['reasons'].append('OUTLIER_ROBUST')
+                return res2
+
+        elif outlier_mode == 'drop':
+            # single-frame salvage: drop the suspect (weight set to an exact 0, not
+            # the min_weight floor), refit on the other 3 + velocity. The refit has
+            # dof 0 (6 reproj + 2 velocity - 8 unknowns) so NO_REDUNDANCY appears and
+            # the chi-square check goes silent -- the drop is itself the consistency
+            # evidence, and the 3 survivors still pin R, t and the observable sizes.
+            # Only ONE point is ever dropped; two lost points give dof < 0
+            # (UNDERDETERMINED), so a frame needing two drops rightly stays rejected.
+            # EXPERIMENTAL: identification is unreliable, so this can salvage a frame
+            # to a wrong pose -- compare against 'flag' before trusting it.
+            if res['reproj_resid'][k] > outlier_sigma:
+                w2 = w.copy()
+                w2[k] = 0.0                      # exact zero: point fully excluded
+                # the 3-point fit is exactly determined (dof 0), so one parameter is
+                # inevitably weakly observed and cond(J) is large -- that is reported
+                # by NO_REDUNDANCY and the soft observability gates, not by the hard
+                # conditioning net, so relax cond_max for the refit.
+                res2 = _fit_and_verdict(w2, cond_max=np.inf)
+                if not res2['reject']:           # salvage succeeded
+                    res2['outlier_idx'] = k
+                    res2['soft_reasons'].append('KEYPOINT_OUTLIER')
+                    res2['reasons'].append('KEYPOINT_OUTLIER')
+                    return res2
+    return res

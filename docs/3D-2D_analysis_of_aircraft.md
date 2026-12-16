@@ -737,6 +737,37 @@ but the cost is identically zero and the quality check goes silent); two points
 lost gives dof = −2 and the problem is formally underdetermined. **Reject on
 dof < 0.**
 
+### Outliers: detectable, but not locatable from one frame
+
+A keypoint that is not merely noisy but **truly wrong** — off by many sigma through
+occlusion, a mislabelled point, or a second aircraft — is easy to *detect*: it inflates
+the cost and trips `FIT_INCONSISTENT`. *Locating* which of the four points is the bad
+one, from a single image, is a different matter, and the two-degree redundancy makes it
+essentially impossible in general. Drop any one point and the system is exactly
+determined (8 residuals, 8 unknowns): every "which point is the outlier" hypothesis
+refits with cost ≈ 0, so the fit cannot tell them apart. The left and right wingtips are
+additionally near-symmetric (the same ambiguity as the
+[180° roll](#an-ambiguity-that-cannot-be-resolved-from-one-image)). Over ~560 synthetic
+single-outlier frames, every single-frame identifier tried — largest reprojection
+residual, largest residual under a robust loss, and the leave-one-out held-out residual —
+mislabelled the culprit often, and even a strict consensus-plus-dominance gate was wrong
+on ~40% of the frames it was confident about.
+
+The implementation therefore exposes the choice as a parameter, `outlier_mode`
+(`DEFAULT_ALGO_PARAMS` in `main.py`; `OUTLIER_MODES` in `docs/joint_solver.py`), applied
+only once a frame is already rejected as inconsistent, so clean frames are never touched:
+
+| `outlier_mode` | What it does |
+|----------------|--------------|
+| `off` | no outlier handling (the earlier behaviour). |
+| `flag` *(default)* | report a best-guess `outlier_idx` with an `OUTLIER_SUSPECTED` soft reason, **keep the hard reject**. The reliable repair is cross-frame, so the multi-frame pipeline (Part IV) consumes this flag and fills the frame from its neighbours. |
+| `robust` | re-solve with a `soft_l1` loss that down-weights (does not drop) the outlier; accept if the inconsistency clears (`OUTLIER_ROBUST`). |
+| `drop` | **experimental** single-frame salvage: drop the suspect keypoint (weight set to an exact 0, not the `min_weight` floor, so its two residuals vanish entirely), refit the pose on the other three points and the velocity, accept if no longer hard-rejected (`KEYPOINT_OUTLIER`). The refit is exactly determined (`dof = 0`, hence `NO_REDUNDANCY`), one parameter is weakly observed — reported by the soft gates, so the hard conditioning net is relaxed for this refit — and only one point is ever dropped (two drops would give `dof < 0`). Because localisation is unreliable, `drop` can salvage to a **wrong** pose; compare it against `flag` before trusting it. |
+
+> **Rule, restated.** Detection is cheap and honest; single-frame localisation is not.
+> Prefer `flag` and let time (the multi-frame pipeline) resolve the outlier; reach for
+> `drop` only with the ~40% caveat in mind.
+
 ### Deciding when not to answer
 
 Everything above bounds the damage; none of it recovers missing information. The
@@ -878,6 +909,8 @@ deliberately loose and only fire on genuinely impossible frames:
 | `ratio_max` ($k$) | `6.0` | shape ratio bound $(1/k)L_2 \le L_1 \le k L_2$. $k = 3$ was too tight: it clamped real wide-wing targets (TEST4 has $L_1/L_2 = 10/20 = 0.5$) and rejected good frames. |
 | `alpha_min / max` | `0.0 / 1.0` | wing attachment point on the body segment. |
 | `L1_min/max`, `L2_min/max` | off | absolute size boxes; left open unless a size range is known. |
+| `outlier_mode` | `flag` | how a single gross-outlier keypoint is handled once a frame is inconsistent (`off` / `flag` / `robust` / `drop`); see [Outliers](#outliers-detectable-but-not-locatable-from-one-frame). `flag` reports a suspect and keeps the reject; `drop` is the experimental single-frame salvage. |
+| `outlier_sigma` | `5.0` | (`drop` only) how many sigma the suspect keypoint's reprojection residual must exceed before it is dropped and the pose refit. |
 | `p_value` | `1e-5` | chi-square fit test; loosened from `1e-3`, which flagged frames whose only fault was a noise model slightly tighter than the data. Set `sigma_px` / `sigma_V_deg` to the real noise to tighten it back. |
 | `cond_max` | `1e7` | ill-conditioning safety net. |
 | `gate_px` | `120.0` | minimum projected body/wing length [px] for the size to be observable. |
