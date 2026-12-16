@@ -3671,7 +3671,53 @@ class AircraftViewer:
             for name, kc, kf, kg, unit in dims:
                 fv = f"{_derr(kf, kg):8.3f}" if sd["filtered"] else "     —  "
                 rows.append(f"  {name}: {_derr(kc, kg):8.3f}  {fv}  {unit}")
+        rows += self._outlier_report_lines()
         return rows
+
+    def _outlier_report_lines(self):
+        """Report lines tallying injected vs detected 2D outliers, or [].
+
+        Injected counts come from doc["Outlier_2D"] (we generate them, so they are
+        known ground truth). Detection comes from the solver's per-frame best-guess
+        Rejection["outlier_idx"] (one keypoint per frame, set by any outlier_mode
+        but 'off' once a frame is inconsistent). A flagged keypoint that was really
+        injected is a correct detection; any other flag is a false positive.
+        """
+        docs = (self._scenario or {}).get("docs")
+        if not docs:
+            return []
+        inj_kpts = inj_frames = 0
+        detected = correct = false_pos = 0
+        have_verdict = False
+        for d in docs:
+            injected = set(d.get("Outlier_2D") or [])
+            inj_kpts += len(injected)
+            inj_frames += 1 if injected else 0
+            rej = d.get("Rejection")
+            if rej is None:
+                continue
+            have_verdict = True
+            oi = rej.get("outlier_idx")
+            if oi is not None and 0 <= oi < len(KEYPOINTS):
+                detected += 1
+                if ELEMENT_2D[KEYPOINTS[oi]] in injected:
+                    correct += 1
+                else:
+                    false_pos += 1
+        if inj_kpts == 0 and not have_verdict:
+            return []
+        lines = ["", "OUTLIERS  (injected vs detected)",
+                 f"  injected      : {inj_kpts} kpts in {inj_frames} frames"]
+        if have_verdict:
+            lines += [
+                f"  detected      : {detected} frames flagged",
+                f"  correct       : {correct}  (flagged a true outlier)",
+                f"  false detect  : {false_pos}  (flagged a good keypoint)",
+                f"  missed        : {inj_frames - correct}  (injected, not caught)",
+            ]
+        else:
+            lines.append("  (solve the scenario for detection stats)")
+        return lines
 
     def _render_scenario_report(self):
         """Text-only summary view: all scenario aggregate statistics in one

@@ -185,3 +185,42 @@ def test_scn_renders_zoomed(viewer):
     viewer._scn_xlim = (2.0, 7.0)
     viewer._on_view("Scenario results")         # applies the x-zoom, must not raise
     assert viewer._ax_sc2d.get_xlim()[0] == pytest.approx(2.0, abs=0.01)
+
+
+# ── outlier report section (injected vs detected) ─────────────────────────────
+
+def _scn_with(viewer, docs):
+    viewer._scenario = {"docs": docs, "n": len(docs), "prefix": "T_", "label": "t"}
+
+
+def test_outlier_report_counts_injected_detected_false_missed(viewer):
+    _scn_with(viewer, [
+        {"Outlier_2D": ["p2_nose"], "Rejection": {"outlier_idx": 1}},      # correct
+        {"Outlier_2D": ["p3_left_wing"], "Rejection": {"outlier_idx": None}},  # missed
+        {"Outlier_2D": [], "Rejection": {"outlier_idx": 0}},               # false pos
+        {"Outlier_2D": ["p1_tail"], "Rejection": {"outlier_idx": 2}},      # false + missed
+        {"Outlier_2D": [], "Rejection": {"outlier_idx": None}},
+    ])
+    txt = "\n".join(viewer._outlier_report_lines())
+    assert "OUTLIERS" in txt
+    assert "injected      : 3 kpts in 3 frames" in txt
+    assert "detected      : 3 frames flagged" in txt
+    assert "correct       : 1" in txt
+    assert "false detect  : 2" in txt
+    assert "missed        : 2" in txt
+
+
+def test_outlier_report_empty_without_scenario(viewer):
+    assert viewer._outlier_report_lines() == []
+
+
+def test_outlier_report_injected_only_before_solve(viewer):
+    _scn_with(viewer, [{"Outlier_2D": ["p2_nose"], "Rejection": None}])
+    txt = "\n".join(viewer._outlier_report_lines())
+    assert "injected      : 1 kpts in 1 frames" in txt
+    assert "detection stats" in txt            # no verdict yet
+
+
+def test_outlier_report_absent_when_none_injected_and_unsolved(viewer):
+    _scn_with(viewer, [{"Outlier_2D": [], "Rejection": None}])
+    assert viewer._outlier_report_lines() == []
