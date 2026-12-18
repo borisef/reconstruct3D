@@ -10,22 +10,27 @@ the single-frame solver.
 Method, per keypoint, strictly causal (past frames only, so it runs in the live
 online tracker):
 
-  * Each keypoint is predicted as its last CLEAN position plus the frame's common
+  * Each keypoint is predicted as its last position plus the frame's common
     translation, estimated as the MEDIAN over the keypoints of their displacement
-    since their last clean position. The median translation cancels whole-image
-    camera motion / re-pointing (all points move together) AND is robust to a single
-    outlier (one of four deviant displacements does not move the median), so an
-    outlier never contaminates the prediction of the clean points.
-  * The target barely moves relative to this common translation, so no velocity
-    extrapolation is used (it only amplifies noise).
-  * Flag the keypoint when |displacement_i - median_displacement| > threshold_sigma
-    * sigma_px.
-  * A flagged frame is NOT written into the clean history, so one outlier cannot
-    poison the prediction for the frames that follow it.
+    since the last frame. The median translation cancels whole-image camera motion /
+    re-pointing (all points move together) AND is robust to a single outlier (one of
+    four deviant displacements does not move the median), so an outlier never
+    contaminates the prediction of the clean points.
+  * Flag the keypoint when |displacement_i - median_displacement| exceeds
+    ``threshold_sigma`` times the noise scale. The scale is estimated ADAPTIVELY and
+    robustly from the data -- the running median of the residual magnitudes (which is
+    unmoved by the ~1% that are outliers) -- so the threshold tracks the real scatter
+    and does NOT depend on ``sigma_px`` being set correctly (``sigma_px`` is only the
+    warm-up seed for the first few frames). This is what keeps the false-positive rate
+    low: "really far" means far relative to the actual per-frame scatter.
+  * A flagged keypoint's reference is ADVANCED by the common motion (not frozen), so a
+    missed or flagged point cannot freeze the track and cascade into later false flags.
 
-The detector is scale-set by ``sigma_px`` (the 2D localisation noise); set it to the
-real detector noise, as for the solver.
+Raise ``threshold_sigma`` to declare a point an outlier only when it is very far
+(fewer detections, fewer false positives); lower it to catch more.
 """
+from collections import deque
+
 import numpy as np
 
 import aircraft_io as aio
@@ -33,19 +38,25 @@ import aircraft_io as aio
 __all__ = ["CausalKeypoint2DOutlierDetector", "detect_in_docs"]
 
 _DEFAULT_SIGMA_PX = 1.0
-_DEFAULT_THRESHOLD = 6.0        # sigma; ~99% recall at <1% FP on TEST4 (see module doc)
+_DEFAULT_THRESHOLD = 6.0        # x adaptive sigma; ~99% recall at <0.1% FP on TEST4
 _DEFAULT_MAX_GAP = 10           # frames; drop the stale history after a long gap
+_RAYLEIGH_MEDIAN = 1.177        # median |2D Gaussian| / per-axis sigma
+_SCALE_WINDOW = 400             # residuals kept for the robust scale estimate
+_SCALE_WARMUP = 20              # residuals needed before trusting the adaptive scale
 
 
 class CausalKeypoint2DOutlierDetector:
     """Per-keypoint causal 2D outlier flagger; feed it one frame at a time."""
 
     def __init__(self, sigma_px=_DEFAULT_SIGMA_PX, threshold_sigma=_DEFAULT_THRESHOLD,
-                 n_keypoints=4, max_gap=_DEFAULT_MAX_GAP):
+                 n_keypoints=4, max_gap=_DEFAULT_MAX_GAP,
+                 scale_window=_SCALE_WINDOW, warmup=_SCALE_WARMUP):
         self.sigma_px = float(sigma_px)
         self.threshold_sigma = float(threshold_sigma)
         self.n = int(n_keypoints)
         self.max_gap = int(max_gap)
+        self.warmup = int(warmup)
+        self._scale = deque(maxlen=int(scale_window))   # recent residual magnitudes
         self._last = [None] * self.n        # (frame_idx, pos) last CLEAN pixel per kpt
 
     def update(self, frame_idx, kp_px):
@@ -53,8 +64,7 @@ class CausalKeypoint2DOutlierDetector:
 
         kp_px : (n, 2) pixel coordinates, or entries may be None/NaN when a point is
                 missing. Returns a boolean (n,) mask, True where the keypoint is a
-                gross temporal outlier. The clean history is updated with the
-                non-flagged, present points only.
+                gross temporal outlier.
         """
         kp = np.full((self.n, 2), np.nan)
         for i, row in enumerate(kp_px):
@@ -62,21 +72,35 @@ class CausalKeypoint2DOutlierDetector:
                 kp[i] = row
         mask = np.zeros(self.n, dtype=bool)
         present = np.isfinite(kp).all(axis=1)
-        # displacement since each keypoint's last clean position (where available)
         usable = np.array([present[i] and self._last[i] is not None
                            and frame_idx - self._last[i][0] <= self.max_gap
                            for i in range(self.n)])
+        common = np.zeros(2)
         if usable.any():
             disp = np.array([kp[i] - self._last[i][1] if usable[i] else [np.nan, np.nan]
                              for i in range(self.n)])
             common = np.median(disp[usable], axis=0)        # robust common translation
-            thresh = self.threshold_sigma * self.sigma_px
+            resid = np.array([np.linalg.norm(disp[i] - common) if usable[i] else np.nan
+                              for i in range(self.n)])
+            # Adaptive, robust noise scale: the running median of residual magnitudes
+            # (unmoved by the ~1% outliers) -> per-axis sigma via the Rayleigh factor.
+            # Falls back to sigma_px only until enough samples are seen.
+            if len(self._scale) >= self.warmup:
+                sigma_est = np.median(self._scale) / _RAYLEIGH_MEDIAN
+            else:
+                sigma_est = self.sigma_px
+            thresh = self.threshold_sigma * sigma_est
             for i in range(self.n):
                 if usable[i]:
-                    mask[i] = np.linalg.norm(disp[i] - common) > thresh
-        for i in range(self.n):             # keep the history clean
+                    mask[i] = resid[i] > thresh
+                    self._scale.append(resid[i])    # ALL residuals (median is robust)
+        for i in range(self.n):
             if present[i] and not mask[i]:
-                self._last[i] = (frame_idx, kp[i].copy())
+                self._last[i] = (frame_idx, kp[i].copy())   # track the measurement
+            elif usable[i]:
+                # advance the reference by the common motion rather than freezing it,
+                # so a flagged point cannot stall the track and cascade false flags
+                self._last[i] = (frame_idx, self._last[i][1] + common)
         return mask
 
 

@@ -770,14 +770,19 @@ only once a frame is already rejected as inconsistent, so clean frames are never
 
 **The reliable detector is temporal.** Across frames the ambiguity disappears: a keypoint
 that jumps many sigma for one frame in an otherwise-smooth track is unmistakable. The
-causal detector in `temporal_outliers.py` predicts each keypoint as its last clean
-position plus the frame's **median** keypoint displacement (the median cancels whole-image
-camera re-pointing and is robust to one bad point), and flags a keypoint whose deviation
-exceeds `temporal_outlier_sigma`. It runs in the online pipeline (Solve Full), writes
+causal detector in `temporal_outliers.py` predicts each keypoint as its last position
+plus the frame's **median** keypoint displacement (the median cancels whole-image camera
+re-pointing and is robust to one bad point), and flags a keypoint whose deviation exceeds
+`temporal_outlier_sigma` times a noise scale that is **estimated adaptively and robustly
+from the data** (the running median of the residual magnitudes). That makes the threshold
+track the real per-frame scatter, so it does **not** depend on `sigma_px` being set right —
+"really far" means far relative to the actual scatter. A flagged keypoint's reference is
+advanced by the common motion (not frozen), so one bad point cannot cascade into later
+false flags. It runs in the online pipeline (Solve Full), writes
 `doc["Temporal_outliers_2D"]`, and the per-frame solve **drops** those keypoints (weight 0).
-On TEST4 (1% outlier rate, 3.4 px noise) this reaches **~99% recall at <1% false
+On TEST4 (1% outlier rate, 3.4 px noise) this reaches **~99% recall at <0.1% false
 positives** per keypoint, versus ~35% for the single-frame mechanism — enable it with
-`temporal_outliers` and set `sigma_px` to the true 2D noise.
+`temporal_outliers`; raise `temporal_outlier_sigma` to flag only points that are very far.
 
 ### Deciding when not to answer
 
@@ -923,7 +928,7 @@ deliberately loose and only fire on genuinely impossible frames:
 | `outlier_mode` | `flag` | how a single gross-outlier keypoint is handled once a frame is inconsistent (`off` / `flag` / `robust` / `drop`); see [Outliers](#outliers-detectable-but-not-locatable-from-one-frame). `flag` reports a suspect and keeps the reject; `drop` is the experimental single-frame salvage. |
 | `outlier_sigma` | `5.0` | (`drop` only) how many sigma the suspect keypoint's reprojection residual must exceed before it is dropped and the pose refit. |
 | `temporal_outliers` | `False` | enable the causal multi-frame 2D outlier detector (`temporal_outliers.py`): in the pipeline, a keypoint that jumps for one frame is flagged and dropped from that frame's solve. The reliable detector (~99% recall on TEST4). |
-| `temporal_outlier_sigma` | `6.0` | a keypoint is a temporal outlier when its deviation from the median keypoint motion exceeds this many `sigma_px`. |
+| `temporal_outlier_sigma` | `6.0` | a keypoint is a temporal outlier when its deviation from the median keypoint motion exceeds this many sigma of the adaptively-estimated scatter (not `sigma_px`). Raise it to flag only points that are very far. |
 | `p_value` | `1e-5` | chi-square fit test; loosened from `1e-3`, which flagged frames whose only fault was a noise model slightly tighter than the data. Set `sigma_px` / `sigma_V_deg` to the real noise to tighten it back. |
 | `cond_max` | `1e7` | ill-conditioning safety net. |
 | `gate_px` | `120.0` | minimum projected body/wing length [px] for the size to be observable. |

@@ -67,3 +67,36 @@ def test_detect_in_docs_sets_field_and_names():
     assert flagged[6] == ["p1_tail"]
     assert docs[6]["Temporal_outliers_2D"] == ["p1_tail"]
     assert all(docs[i]["Temporal_outliers_2D"] == [] for i in range(len(docs)) if i != 6)
+
+
+def _noisy_docs(n=60, sigma=3.0, outlier_frame=40, outlier_kp=2, seed=0):
+    import numpy as np
+    rng = np.random.default_rng(seed)
+    base = np.array([[-50.0, 0.0], [50.0, 0.0], [0.0, -40.0], [0.0, 40.0]])
+    docs = []
+    for i in range(n):
+        f = base + np.array([2.0 * i, 1.0 * i]) + rng.normal(0.0, sigma, size=(4, 2))
+        if i == outlier_frame:
+            f[outlier_kp] += np.array([40.0, 0.0])
+        c2 = {name: {"Noisy_GT": {"u": f[j][0], "v": f[j][1]}}
+              for j, name in enumerate(aio.KEYPOINTS_2D)}
+        docs.append({"Coordinates_2D": c2})
+    return docs
+
+
+def test_adaptive_threshold_is_independent_of_sigma_px():
+    import copy
+    docs = _noisy_docs()
+    f_small = detect_in_docs(copy.deepcopy(docs), sigma_px=1.0, threshold_sigma=6.0)
+    f_big = detect_in_docs(copy.deepcopy(docs), sigma_px=50.0, threshold_sigma=6.0)
+    # past warm-up the scale is data-driven, so the flags match for any sigma_px
+    assert f_small[25:] == f_big[25:]
+    assert f_small[40] == ["p3_left_wing"]
+
+
+def test_no_false_flags_on_real_noise_with_tiny_sigma_px():
+    # The reported bug: a too-small sigma_px used to flag normal scatter. The
+    # adaptive scale must not, even at sigma_px far below the true 3 px noise.
+    docs = _noisy_docs(outlier_frame=-1)        # no injected outlier
+    flagged = detect_in_docs(docs, sigma_px=1.0, threshold_sigma=6.0)
+    assert all(f == [] for f in flagged[25:])   # past warm-up: no false flags
