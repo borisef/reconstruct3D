@@ -12,7 +12,7 @@ import flip_fix as ff
 import main_compare_filters as mcf
 import rigid_refit as rr
 import trajectory_filter as tf
-from test_flip_fix import (TEST4, TEST4_ALGO, _add_fin, _attach_scenario,
+from test_flip_fix import (TEST4, TEST4_ALGO, _attach_scenario,
                            _inject_flip, _reject, _rot_err, _scenario,
                            _test4_solved, viewer)  # noqa: F401
 
@@ -223,19 +223,13 @@ def test_geometry_override_and_empty_scenario():
 
 
 def test_fix_flip_after_refit_equals_fix_flip_alone():
-    a = _add_fin(_scenario(60, (20, 40), n=16))
+    a = _scenario(60, (20, 40), n=16)
     _inject_flip(a[5])
     b = copy.deepcopy(a)
     ra = ff.fix_flips(a)
-    flipped = _rot_err(b[5])
-    c = copy.deepcopy(b)
-    for d in c:
-        del d["Tail_top_2D"]
-    rr.refit_scenario(c)
-    # without a fin the refit is local: it keeps the flipped frame flipped
-    assert flipped > 90 and _rot_err(c[5]) > 90
-    assert c[5]["Rigid_refit"]["branch"] == "refit"
-    # with one, the frame's fin turns the refit to the right branch
+    assert ra["switched_idx"] == [5] and _rot_err(a[5]) < 5.0
+    # the rigid refit's up check turns the refit to the right branch too
+    # (no fin keypoint, from the four keypoints alone)
     res = rr.refit_scenario(b)
     assert res["fin_switched_idx"] == [5] and _rot_err(b[5]) < 5.0
     assert b[5]["Rigid_refit"]["branch"] == "mirror"
@@ -308,7 +302,7 @@ def test_refit_keeps_rejection_when_the_geometry_is_out_of_bounds():
 
 
 def test_refit_after_fix_flip_unrejection_keeps_it():
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     _reject(docs[5], ["FIT_INCONSISTENT"])
     ff.fix_flips(docs)
@@ -324,7 +318,7 @@ def test_size_rejection_fix_flip_keeps_is_cured_by_the_refit():
     # A flipped frame rejected for its size: Fix Flip corrects the branch but
     # (keeping the frame's own size) leaves it rejected; Rigid Refit, with
     # the causal size, accepts it.
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     _reject(docs[5], ["BOUND_ACTIVE", "L2_RANGE_NOT_MET"])
     res = ff.fix_flips(docs)
@@ -357,44 +351,23 @@ def test_refit_fixes_test4_knife_edge_frame(viewer):
 
 @pytest.mark.parametrize("i,branch", [(4900, "mirror"), (4903, "mirror"),
                                       (4901, "refit")])
-def test_refit_fin_picks_the_branch_fix_flip_could_not(viewer, i, branch):
+def test_refit_up_check_picks_the_branch_fix_flip_could_not(viewer, i, branch):
     # TEST4 frames 4901 / 4904 (1-based) of the same run: knife-edge, solved
-    # with a ~3.4 m span on the side the fin contradicts. With that own size
-    # FixFlip has no distinct mirror (fin conflict, without its free-span fin
-    # fit); with the rigid size the refit's mirror exists and the frame's fin
-    # picks it. Frame 4902's fin agrees with the local refit.
+    # with a ~3.4 m span. With that collapsed own size FixFlip has no distinct
+    # mirror, so it leaves the frame undecided; with the rigid size the refit's
+    # mirror exists and the up check picks it. Frame 4902's solved roll is up.
     d = _test4_solved(viewer, i)
     assert d["Rejection"]["reject"] is False and _rot_err(d) > 60
     assert _geom_of(d)["L2"] < 4
-    res = ff.fix_flips([d], params={"fin_fit": False})
-    assert res["switched_idx"] == [] and res["fin_fit_idx"] == []
+    res = ff.fix_flips([d])
+    assert res["switched_idx"] == []
     if branch != "refit":
-        assert res["fin_conflict_idx"] == [0]
+        assert res["undecided_idx"] == [0]
     geom = {"L1": 10.0, "L2": 20.0, "alpha": 0.1}
-    # without the fin the local refit lands on the inverted branch
-    nofin = copy.deepcopy(d)
-    del nofin["Tail_top_2D"]
-    rr.refit_scenario([nofin], geometry=geom)
-    assert nofin["Rigid_refit"]["branch"] == "refit"
-    assert (_rot_err(nofin) > 150) is (branch != "refit")
     res = rr.refit_scenario([d], geometry=geom)
     b = d["Rigid_refit"]
     assert b["branch"] == branch and set(b["fin_cos"]) >= {"refit"}
     assert res["fin_switched_idx"] == ([] if branch == "refit" else [0])
-    assert _rot_err(d) < 3.0
-
-
-@pytest.mark.parametrize("i", [4900, 4903])
-def test_refit_after_the_fin_fit_finds_the_rigid_pose(viewer, i):
-    # The same frames with Fix Flip's default free-span fin fit: it already
-    # puts the fin up (L2 ~ 5 m, still ~30 deg off); the rigid size then
-    # gives the right roll by the local refit alone.
-    d = _test4_solved(viewer, i)
-    assert ff.fix_flips([d])["fin_fit_idx"] == [0]
-    res = rr.refit_scenario([d], geometry={"L1": 10.0, "L2": 20.0,
-                                           "alpha": 0.1})
-    assert res["fin_switched_idx"] == []
-    assert d["Rigid_refit"]["branch"] == "refit"
     assert _rot_err(d) < 3.0
 
 
@@ -450,9 +423,10 @@ def test_viewer_rigid_refit_status_output_and_filtering(viewer):
     json.dumps(out)
     rb = out["rigid_refit"]
     assert rb["refit_ids"] == list(range(16)) and rb["unrejected_ids"] == [5]
-    assert rb["fin_switched_ids"] == []             # no fin in this scenario
+    assert rb["fin_switched_ids"] == []             # nothing flipped here
     assert rb["frames"][5]["branch"] == "refit"
-    assert rb["frames"][5]["fin_cos"] is None
+    # the up check runs on every frame: its per-branch scores are recorded
+    assert set(rb["frames"][5]["fin_cos"]) == {"refit", "mirror"}
     assert rb["params"] == dict(rr.REFIT_PARAMS, history_frames=6)
     assert rb["final_geometry"] == pytest.approx(G[-1])
     assert all(f["geometry"] == pytest.approx(g)

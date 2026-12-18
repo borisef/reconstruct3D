@@ -444,8 +444,8 @@ def scenario_doc(scn, i):
             aio.VARIANTS_3D, GT=aio.vec3(P))
         px = aio.project_pixel(np.asarray(P, dtype=float), fx, fy, cx, cy)
         doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(px))
-    # The fin tip (tail_top), when the dataset has it: an extra 2D observation
-    # the solvers do not use; FixFlip reads the fin's image direction from it.
+    # The fin tip (tail_top), when the dataset has it: an illustration-only 2D
+    # keypoint (drawn schematically); neither the solvers nor FixFlip use it.
     if coords.get("tail_top") is not None:
         P = np.asarray(_yflip(coords["tail_top"]), dtype=float)
         doc["Tail_top_2D"] = aio.variant_block(
@@ -1717,9 +1717,6 @@ class AircraftViewer:
                                  if (d.get("Flip_fix") or {}).get("switched")],
                 "unrejected_ids": [i for i, d in enumerate(docs)
                                    if (d.get("Flip_fix") or {}).get("unrejected")],
-                "fin_fit_ids": [i for i, d in enumerate(docs)
-                                if (d.get("Flip_fix") or {}).get("branch")
-                                == "fin_fit"],
                 "params": dict(run.get("params") or ff.FLIP_PARAMS),
                 "frames": frames,
                 "solved_coord_wrt_camera": solved}
@@ -1898,14 +1895,11 @@ class AircraftViewer:
         its rejection -- see ``flip_fix.unreject_check``; otherwise Filter All
         still ignores it).
         Each frame is decided from that frame ALONE (no other frame, past or
-        future): by its observed fin (the 2D tail -> tail_top keypoints, when
-        the scenario has them) -- the branch (solved, roll mirror, or head/tail
-        turn) whose fin points the observed way becomes the Computed solution
-        -- or, when none does and the frame's span was unmeasured, a pose
-        refit with a free span that puts the fin the observed way
-        (``flip_fix.fin_fit``) -- else, for a nose solved against the
-        velocity, by the velocity; otherwise the frame is undecided and keeps
-        its solve.
+        future): for a nose solved against the velocity, by the velocity (the
+        head/tail turn); otherwise by which way its hypothetical fin points --
+        the branch (solved or roll mirror) whose fin (the aircraft up-vector
+        from the four keypoints) points toward camera-up becomes the Computed
+        solution; otherwise the frame is undecided and keeps its solve.
         Re-running it is idempotent. It invalidates any earlier filtering.
         Returns a short summary for Solve Full (None when it did not run).
         """
@@ -1959,13 +1953,8 @@ class AircraftViewer:
                f"{res.get('n_velocity', 0)} by the velocity, "
                f"{res.get('n_undecided', 0)} undecided")
         conflict = res.get("fin_conflict_idx") or []
-        fin_fit = res.get("fin_fit_idx") or []
-        if fin_fit:
-            msg += (f"; {len(fin_fit)} refit to the fin with a free span "
-                    "(frames " + ", ".join(str(i + 1) for i in fin_fit[:5])
-                    + (", …" if len(fin_fit) > 5 else "") + ")")
         if conflict:
-            msg += (f"; {len(conflict)} still contradict the fin (frames "
+            msg += (f"; {len(conflict)} still have the fin down (frames "
                     + ", ".join(str(i + 1) for i in conflict[:5])
                     + (", …" if len(conflict) > 5 else "") + ")")
         if had_refit:
@@ -1974,8 +1963,7 @@ class AircraftViewer:
         self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
-        return (f"flip fix: {res['n_switched']}/{n_all} switched"
-                + (f", {len(fin_fit)} fin fit" if fin_fit else ""))
+        return f"flip fix: {res['n_switched']}/{n_all} switched"
 
     def _on_rigid_refit(self, _event):
         """Rigid Refit button: re-fit every frame's pose with a fixed size.
@@ -2363,8 +2351,6 @@ class AircraftViewer:
         rrb = self.doc.get("Rigid_refit") or {}
         switched = bool(ffb.get("switched"))
         flip = "  —  FLIP FIXED" if switched else ""
-        if switched and ffb.get("branch") == "fin_fit":
-            flip += " (fin fit)"
         if ffb.get("unrejected") and rej:
             flip += (" (was rejected: "
                      + ", ".join(rej.get("flip_fix_cleared") or []) + ")")

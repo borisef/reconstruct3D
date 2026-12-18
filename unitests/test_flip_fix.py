@@ -26,7 +26,11 @@ INJECTED = (7, 8, 20)
 def _scenario(view_deg, roll_deg, n=30, seed=0, method="joint constrained"):
     """A solved 30-frame scenario: 30 m x 40 m aircraft at ~2 km flying along
     x, its body at ``view_deg`` to the line of sight, roll ramping over
-    ``roll_deg``; 0.5 px / 0.5 deg noise, 0.1 s frames."""
+    ``roll_deg``; 0.5 px / 0.5 deg noise, 0.1 s frames.
+
+    With a moderate roll the aircraft is upright (its fin points toward
+    camera-up), so FixFlip's up check keeps the right branch; with a roll near
+    180 deg it genuinely flies inverted (fin down)."""
     rng = np.random.default_rng(seed)
     cam = mcf._camera()
     v = np.deg2rad(view_deg)
@@ -60,22 +64,6 @@ def _inject_flip(d):
     algo.store_computed(d, P)
 
 
-def _add_fin(docs, height=5.0, sigma_px=0.5, seed=1):
-    """Attach an observed fin tip (``Tail_top_2D``, TEST4-style) to each
-    frame: the GT tail raised ``height`` m along the GT up-vector, projected,
-    plus ``sigma_px`` noise on the Noisy_GT copy."""
-    rng = np.random.default_rng(seed)
-    for d in docs:
-        G = ff._points(d, "GT")
-        n = np.cross(G[3] - G[2], G[1] - G[0])
-        fx, fy, cx, cy = aio.camera_intrinsics(d["Camera_parameters"])
-        top = aio.project_pixel(G[0] + height * n / np.linalg.norm(n),
-                                fx, fy, cx, cy)
-        d["Tail_top_2D"] = aio.variant_block(
-            GT=aio.vec2(top), Noisy_GT=aio.vec2(top + rng.normal(0, sigma_px, 2)))
-    return docs
-
-
 # --------------------------------------------------------------------------- #
 # building blocks
 # --------------------------------------------------------------------------- #
@@ -105,11 +93,20 @@ def test_rotation_helpers():
     assert ff.rotation_angle_deg(R, R) == pytest.approx(0.0, abs=1e-6)
 
 
+def test_fin_up_score_is_the_cameras_up_component_of_the_fin():
+    d = _scenario(60, (20, 40), n=2)[0]
+    G = ff._points(d, "GT")
+    assert ff.fin_up_score(G) > 0.5                 # upright aircraft: fin up
+    m = ru.upright_mirror(*G)
+    assert ff.fin_up_score(np.array([G[0], G[1], m[0], m[1]])) < -0.5
+    assert ff.fin_up_score(np.full((4, 3), 1.0)) is None    # degenerate
+
+
 # --------------------------------------------------------------------------- #
 # fix_flips on scenarios: strictly per frame
 # --------------------------------------------------------------------------- #
-def test_fix_flips_restores_injected_flips_by_the_fin():
-    docs = _add_fin(_scenario(60, (20, 40)))
+def test_fix_flips_restores_injected_flips_by_the_up_check():
+    docs = _scenario(60, (20, 40))
     for i in INJECTED:
         _inject_flip(docs[i])
         assert _rot_err(docs[i]) > 90
@@ -134,22 +131,23 @@ def test_fix_flips_restores_injected_flips_by_the_fin():
 
 
 @pytest.mark.parametrize("view_deg", [60, 90])
-def test_fix_flips_without_a_fin_leaves_the_mirror_undecided(view_deg):
-    # One frame cannot tell the roll mirror apart from its keypoints alone:
-    # no fin -> no decision, the solver's solution is kept (no block).
+def test_fix_flips_up_check_fixes_the_roll_mirror(view_deg):
+    # The roll mirror is resolved from the 3D solution alone (no fin keypoint,
+    # no other frame): the branch whose fin points up is chosen.
     docs = _scenario(view_deg, (8, 14), n=12)
     for i in (3, 7):
         _inject_flip(docs[i])
-    before = [ff._points(d).copy() for d in docs]
     res = ff.fix_flips(docs)
-    assert res["n_switched"] == 0 and res["n_fin"] == 0
-    assert res["undecided_idx"] == list(range(12))
-    for d, P in zip(docs, before):
-        assert np.array_equal(ff._points(d), P) and d.get("Flip_fix") is None
+    assert {3, 7} <= set(res["switched_idx"])
+    assert res["n_undecided"] == 0 and res["n_velocity"] == 0
+    assert max(_rot_err(d) for d in docs) < 10.0
+    for d in docs:
+        assert d["Flip_fix"]["decided_by"] == "fin"
+        assert ff.fin_up_score(ff._points(d)) > 0        # every frame upright
 
 
 def test_fix_flips_no_switch_when_nothing_flipped():
-    docs = _add_fin(_scenario(60, (20, 40)))
+    docs = _scenario(60, (20, 40))
     before = [ff._points(d).copy() for d in docs]
     res = ff.fix_flips(docs)
     assert res["n_switched"] == 0 and res["n_fin"] == len(docs)
@@ -161,7 +159,7 @@ def test_fix_flips_no_switch_when_nothing_flipped():
 def test_fix_flips_corrects_hard_rejected_frames_too():
     # A hard-rejected, inverted frame is switched too, but keeps its
     # rejection (the filter still ignores it).
-    docs = _add_fin(_scenario(60, (20, 40)))
+    docs = _scenario(60, (20, 40))
     for i in INJECTED:
         _inject_flip(docs[i])
     docs[8]["Rejection"] = dict(docs[8]["Rejection"], reject=True)
@@ -180,7 +178,7 @@ def test_fix_flips_frame_result_ignores_every_other_frame():
     """No frame looks at any other, past or future: each frame's result is
     the same as FixFlip on that frame alone, and unchanged when every other
     frame is corrupted, rejected or unsolved."""
-    docs = _add_fin(_scenario(90, (8, 14), n=12))
+    docs = _scenario(90, (8, 14), n=12)
     for i in (2, 5, 9):
         _inject_flip(docs[i])
     full = copy.deepcopy(docs)
@@ -212,7 +210,7 @@ def test_fix_flips_frame_result_ignores_every_other_frame():
 
 
 def test_fix_flips_rejected_frame_without_a_solution_is_left_alone():
-    docs = _add_fin(_scenario(60, (20, 40), n=6))
+    docs = _scenario(60, (20, 40), n=6)
     for k in aio.KEYPOINTS_3D:
         docs[3]["Coordinates_3D"][k]["Computed"] = None
     docs[3]["Rejection"] = dict(docs[3]["Rejection"], reject=True)
@@ -225,8 +223,8 @@ def test_fix_flips_rejected_frame_without_a_solution_is_left_alone():
 @pytest.mark.parametrize("view_deg", [177, 3])
 def test_fix_flips_velocity_turns_a_nose_against_v(view_deg):
     # Nose-/tail-on view: the solver can take the head/tail-reversed branch
-    # (rejected BODY_AXIS_FLIPPED). Without a fin the frame's velocity
-    # decides: the 180 deg-about-the-wings branch puts the nose along V.
+    # (rejected BODY_AXIS_FLIPPED). The frame's velocity decides: the 180
+    # deg-about-the-wings branch puts the nose along V.
     docs = _scenario(view_deg, (20, 40), n=12)
     d = docs[5]
     R_ht = ff.body_rotation(ff._points(d, "GT")) @ np.diag([1.0, -1.0, -1.0])
@@ -237,8 +235,7 @@ def test_fix_flips_velocity_turns_a_nose_against_v(view_deg):
     assert _rot_err(d) > 150
     res = ff.fix_flips(docs)
     assert res["switched_idx"] == [5] and res["n_switched_rejected"] == 1
-    assert res["n_velocity"] == 1 and res["n_fin"] == 0
-    assert res["undecided_idx"] == [i for i in range(12) if i != 5]
+    assert res["n_velocity"] == 1 and res["n_undecided"] == 0
     assert d["Flip_fix"]["branch"] == "head_tail"
     assert d["Flip_fix"]["decided_by"] == "velocity"
     assert d["Flip_fix"]["chi2_head_tail"] is not None
@@ -251,7 +248,7 @@ def test_fix_flips_velocity_turns_a_nose_against_v(view_deg):
 
 
 def test_fix_flips_is_idempotent_and_reversible():
-    docs = _add_fin(_scenario(60, (20, 40)))
+    docs = _scenario(60, (20, 40))
     solved = [ff._points(d).copy() for d in docs]
     for i in INJECTED:
         _inject_flip(docs[i])
@@ -268,16 +265,18 @@ def test_fix_flips_is_idempotent_and_reversible():
         assert np.allclose(ff.solved_points(docs[i]), injected[i])
     # an untouched frame keeps its exact solve
     assert np.array_equal(ff._points(docs[0]), solved[0])
-    # an earlier switch is undone when the frame becomes undecided
-    for d in docs:
-        del d["Tail_top_2D"]
-    ff.fix_flips(docs)
-    for d, P in zip(docs, injected):
-        assert np.array_equal(ff._points(d), P) and d.get("Flip_fix") is None
+    # an earlier switch is undone when the frame becomes undecided: with no
+    # distinct mirror branch the injected (fin-down) frames cannot be decided,
+    # so their switch is reverted to the solver's own (flipped) answer
+    ff.fix_flips(docs, params={"min_branch_sep_deg": 400.0})
+    for i in INJECTED:
+        assert np.array_equal(ff._points(docs[i]), injected[i])
+        assert docs[i].get("Flip_fix") is None
+    assert np.array_equal(ff._points(docs[0]), solved[0])   # untouched frame
 
 
 def test_resolve_clears_flip_fix():
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     ff.fix_flips(docs)
     assert docs[5]["Flip_fix"]["switched"] is True
@@ -291,51 +290,41 @@ def test_fix_flips_empty_and_all_rejected():
     _inject_flip(docs[2])
     for d in docs:
         d["Rejection"] = dict(d["Rejection"], reject=True)
-    # No fin: nothing decides, every solve kept.
-    before = [ff._points(d).copy() for d in docs]
     res = ff.fix_flips(docs)
-    assert res == {"n_chain": 0, "n_rejected": 4, "n_switched": 0,
-                   "n_switched_rejected": 0, "n_unrejected": 0, "n_fin": 0,
-                   "n_velocity": 0, "n_undecided": 4, "switched_idx": [],
-                   "unrejected_idx": [], "undecided_idx": [0, 1, 2, 3],
-                   "fin_conflict_idx": [], "n_fin_fit": 0, "fin_fit_idx": [],
-                   "params": ff.FLIP_PARAMS}
-    for d, P in zip(docs, before):
-        assert np.array_equal(ff._points(d), P) and d.get("Flip_fix") is None
-    # ... each frame's own fin decides it.
-    res = ff.fix_flips(_add_fin(docs))
-    assert res["n_fin"] == 4 and res["switched_idx"] == [2]
-    assert res["n_switched_rejected"] == 1
+    # each rejected frame's own up check decides it; the inverted one switches
+    assert res["n_chain"] == 0 and res["n_rejected"] == 4
+    assert res["switched_idx"] == [2] and res["n_switched_rejected"] == 1
+    assert res["n_fin"] == 4 and res["n_undecided"] == 0
+    assert "fin_fit_idx" not in res and "n_fin_fit" not in res
     assert max(_rot_err(d) for d in docs) < 5.0
 
 
 def test_fix_flips_ignores_retired_params():
-    # an old saved run's temporal params (sigma_rot_deg, max_rate_deg_s)
-    docs = _add_fin(_scenario(60, (20, 40), n=4))
+    # an old saved run's temporal / observed-fin params are ignored; a current
+    # one is applied
+    docs = _scenario(60, (20, 40), n=4)
     res = ff.fix_flips(docs, params={"sigma_rot_deg": 1.0,
-                                     "max_rate_deg_s": 1.0,
-                                     "fin_min_px": 2.0})
-    assert res["params"] == dict(ff.FLIP_PARAMS, fin_min_px=2.0)
+                                     "fin_min_px": 2.0,
+                                     "fin_min_up_gap": 0.4})
+    assert res["params"] == dict(ff.FLIP_PARAMS, fin_min_up_gap=0.4)
 
 
 # --------------------------------------------------------------------------- #
-# per-frame decision from the observed fin (tail -> tail_top)
+# per-frame decision from the hypothetical fin (which way it points vs up)
 # --------------------------------------------------------------------------- #
-def test_fin_choice_follows_the_observed_fin():
-    docs = _add_fin(_scenario(60, (20, 40), n=4))
+def test_fin_choice_picks_the_branch_whose_fin_points_up():
+    docs = _scenario(60, (20, 40), n=4)
     d = docs[2]
     br = ff.branch_fits(d, ff.frame_geometry(d))
     assert [b[3] for b in br] == ["solved", "mirror"]
-    c, cos = ff.fin_choice(d, br)
-    assert c == 0 and cos[0] > 0.95 and cos[1] < -0.5
+    c, up = ff.fin_choice(d, br)
+    assert c == 0 and up[0] > 0.5 and up[1] < -0.5
     _inject_flip(d)
-    c, cos = ff.fin_choice(d, ff.branch_fits(d, ff.frame_geometry(d)))
-    assert c == 1 and cos[0] < -0.5 and cos[1] > 0.95
-    # undecided: fin too short, no fin, or no branch
-    assert ff.fin_choice(d, br, {"fin_min_px": 1e4}) == (None, None)
+    c, up = ff.fin_choice(d, ff.branch_fits(d, ff.frame_geometry(d)))
+    assert c == 1 and up[1] > 0.5 and up[0] < -0.5
+    # undecided: no branch, or the best does not beat the next by the gap
     assert ff.fin_choice(docs[0], []) == (None, None)
-    del d["Tail_top_2D"]
-    assert ff.fin_choice(d, br) == (None, None)
+    assert ff.fin_choice(d, br, {"fin_min_up_gap": 3.0})[0] is None
 
 
 def test_frame_geometry_is_the_frames_own_solved_size():
@@ -348,25 +337,11 @@ def test_frame_geometry_is_the_frames_own_solved_size():
     assert ff.frame_geometry(d) is None
 
 
-def test_fin_direction_px_matches_projected_gt_fin():
-    d = _add_fin(_scenario(60, (20, 40), n=2), sigma_px=0.0)[0]
-    obs = ff.fin_observation(d)
-    t = d["Coordinates_2D"]["p1_tail"]
-    gt = np.array([d["Tail_top_2D"]["GT"]["u"] - t["GT"]["u"],
-                   d["Tail_top_2D"]["GT"]["v"] - t["GT"]["v"]])
-    f = ff.fin_direction_px(d, ff._points(d, "GT"))
-    assert f @ (gt / np.linalg.norm(gt)) > 0.999
-    assert np.linalg.norm(obs) > ff.FLIP_PARAMS["fin_min_px"]
-
-
-def test_fix_flips_fin_fixes_every_frame_even_when_all_are_flipped():
-    # Every frame inverted, knife-edge: the fin fixes each frame on its own.
+def test_fix_flips_up_check_fixes_every_frame_even_when_all_are_flipped():
+    # Every frame inverted, knife-edge: the up check fixes each on its own.
     docs = _scenario(90, (8, 14), n=12)
     for d in docs:
         _inject_flip(d)
-    ref = ff.fix_flips(copy.deepcopy(docs))
-    assert ref["n_fin"] == 0 and ref["n_switched"] == 0
-    _add_fin(docs)
     res = ff.fix_flips(docs)
     assert res["n_fin"] == len(docs)
     assert res["switched_idx"] == list(range(len(docs)))
@@ -379,8 +354,8 @@ def test_fix_flips_fin_fixes_every_frame_even_when_all_are_flipped():
 
 
 @pytest.mark.parametrize("view_deg", [177, 3])
-def test_fix_flips_fin_fixes_head_tail_reversed_frame(view_deg):
-    docs = _add_fin(_scenario(view_deg, (20, 40), n=12))
+def test_fix_flips_velocity_fixes_head_tail_reversed_frame(view_deg):
+    docs = _scenario(view_deg, (20, 40), n=12)
     d = docs[5]
     R_ht = ff.body_rotation(ff._points(d, "GT")) @ np.diag([1.0, -1.0, -1.0])
     P, _ = ff.pose_fit(ff.solver_inputs(d), TRUE_GEOM, R_ht)
@@ -389,55 +364,27 @@ def test_fix_flips_fin_fixes_head_tail_reversed_frame(view_deg):
     res = ff.fix_flips(docs)
     assert 5 in res["switched_idx"]
     assert d["Flip_fix"]["branch"] == "head_tail"
-    assert d["Flip_fix"]["decided_by"] == "fin"
+    assert d["Flip_fix"]["decided_by"] == "velocity"
     assert max(_rot_err(x) for x in docs) < 5.0
 
 
-def test_fix_flips_fin_keeps_genuinely_inverted_aircraft():
-    # The fin is an observation, not an "upright" prior: an aircraft seen
-    # flying upside down stays upside down.
-    docs = _add_fin(_scenario(45, (170, 190), n=12))
-    assert max(_rot_err(d) for d in docs) < 5.0
+def test_fix_flips_up_check_flips_a_genuinely_inverted_aircraft():
+    # The up check is an "upright" prior (the four keypoints alone cannot tell
+    # the roll mirror apart): an aircraft that really flies inverted is turned
+    # upright -- the documented scope limit. The trajectories FixFlip is used
+    # on stay within ~13 deg of camera-up, so this does not occur there.
+    docs = _scenario(45, (170, 190), n=12)
+    assert max(_rot_err(d) for d in docs) < 5.0     # the solve matches GT (down)
     res = ff.fix_flips(docs)
-    assert res["n_switched"] == 0 and res["n_fin"] == len(docs)
-    for i in (3, 7):
-        _inject_flip(docs[i])
-    res = ff.fix_flips(docs)
-    assert res["switched_idx"] == [3, 7]
-    assert max(_rot_err(d) for d in docs) < 5.0
-
-
-def test_fix_flips_short_fin_leaves_the_frame_undecided():
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
-    _inject_flip(docs[5])
-    res = ff.fix_flips(docs, params={"fin_min_px": 1e4})
-    assert res["n_fin"] == 0 and res["switched_idx"] == []
-    assert res["n_undecided"] == 12
-    assert all(d.get("Flip_fix") is None for d in docs)
-    assert _rot_err(docs[5]) > 90
-
-
-def test_fix_flips_reports_frames_contradicting_the_fin():
-    # Mixed: a fin pointing the wrong way on one frame (e.g. a mislabelled
-    # tail_top) switches that frame -- and nothing else.
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
-    t = docs[4]["Coordinates_2D"]["p1_tail"]["Noisy_GT"]
-    top = docs[4]["Tail_top_2D"]["Noisy_GT"]
-    top["u"], top["v"] = 2 * t["u"] - top["u"], 2 * t["v"] - top["v"]
-    res = ff.fix_flips(docs)
-    assert res["switched_idx"] == [4] and res["fin_conflict_idx"] == []
-    # with no alternative branch, the fin cannot be followed: reported (and
-    # the earlier switch is undone)
-    res = ff.fix_flips(docs, params={"min_branch_sep_deg": 400.0})
-    assert res["switched_idx"] == [] and res["fin_conflict_idx"] == [4]
-    assert docs[4]["Flip_fix"]["fin_agrees"] is False
-    # its span is measured (L2 usable): no free-span fin fit is tried
-    assert res["fin_fit_idx"] == [] and docs[4]["Flip_fix"]["fin_fit"] is None
+    assert res["n_switched"] == len(docs)           # ... but the up check flips
+    assert min(_rot_err(d) for d in docs) > 90       # it to upright (away from GT)
+    for d in docs:
+        assert ff.fin_up_score(ff._points(d)) > 0
 
 
 def test_fix_flips_flip_fix_block_is_json_serialisable():
     import json
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     ff.fix_flips(docs)
     json.dumps([d["Flip_fix"] for d in docs])
@@ -524,7 +471,7 @@ def test_viewer_fix_flip_requires_solved_scenario(viewer, monkeypatch):
 
 
 def test_viewer_fix_flip_switches_and_invalidates_filtering(viewer):
-    docs = _add_fin(_scenario(60, (20, 40), n=16))
+    docs = _scenario(60, (20, 40), n=16)
     _inject_flip(docs[5])
     _attach_scenario(viewer, docs)
     viewer._on_filter_all(None)
@@ -549,7 +496,7 @@ def test_viewer_fix_flip_switches_and_invalidates_filtering(viewer):
 
 def test_viewer_fix_flip_rejected_frame_banner_and_output(viewer):
     import json
-    docs = _add_fin(_scenario(60, (20, 40), n=16))
+    docs = _scenario(60, (20, 40), n=16)
     _inject_flip(docs[5])
     docs[5]["Rejection"] = dict(docs[5]["Rejection"], reject=True,
                                 hard_reasons=["ILL_CONDITIONED"])
@@ -575,6 +522,7 @@ def test_viewer_fix_flip_rejected_frame_banner_and_output(viewer):
     assert fb["switched_ids"] == [5]
     assert fb["params"] == ff.FLIP_PARAMS
     assert "frame_times_s" not in fb and "geometry" not in fb
+    assert "fin_fit_ids" not in fb
     assert fb["frames"][5]["rejected"] is True
     assert fb["frames"][5]["branch"] == "mirror"
     # each frame's own size, held fixed in its fits
@@ -586,8 +534,23 @@ def test_viewer_fix_flip_rejected_frame_banner_and_output(viewer):
     assert s["nose"] == pytest.approx([sp[1][0], -sp[1][1], sp[1][2]])
 
 
+def test_viewer_fix_flip_status_and_output(viewer):
+    docs = _scenario(90, (8, 14), n=12)
+    for d in docs:
+        _inject_flip(d)
+    _attach_scenario(viewer, docs)
+    viewer._on_fix_flip(None)
+    txt = viewer._status.get_text()
+    assert "12/12 accepted + 0/0 rejected" in txt
+    assert "12/12 decided by the fin" in txt
+    assert "fin down" not in txt
+    out = viewer._build_scenario_output()
+    assert out["flip_fix"]["switched_ids"] == list(range(12))
+    assert out["flip_fix"]["frames"][0]["decided_by"] == "fin"
+
+
 # --------------------------------------------------------------------------- #
-# GUI / real data: the observed fin (TEST4 tail_top)
+# GUI / real data: TEST4 (no fin keypoint is used -- the up check decides)
 # --------------------------------------------------------------------------- #
 TEST4 = os.path.join(ROOT, "inputs", "TEST4")
 # The algorithm parameters of the reported TEST4 run (0.75 px 2D noise).
@@ -607,7 +570,9 @@ def _test4_doc(v, scn, i, sigma_2d):
     return d
 
 
-def test_viewer_scenario_doc_loads_and_noises_the_fin(viewer):
+def test_viewer_scenario_doc_loads_and_noises_the_fin_tip(viewer):
+    # The fin tip (tail_top) is an illustration-only keypoint: loaded and noised
+    # for drawing, but the solvers and FixFlip do not use it.
     from viewer import load_scenario, scenario_doc
     scn = load_scenario(TEST4)
     d = scenario_doc(scn, 3085)
@@ -616,12 +581,9 @@ def test_viewer_scenario_doc_loads_and_noises_the_fin(viewer):
     gt = d["Tail_top_2D"]["GT"]
     assert [gt["u"], gt["v"]] == pytest.approx(list(aio.project_pixel(
         np.array([tt[0], -tt[1], tt[2]]), fx, fy, cx, cy)))
-    # the fin points image-up from the tail (an upright aircraft)
-    assert ff.fin_observation(d) is None            # no Noisy_GT yet
+    assert (d.get("Tail_top_2D") or {}).get("Noisy_GT") is None
     viewer._noise_seed = 0
     viewer._sample_noisy_doc(d, "2D", 0.75, frame=3085)
-    obs = ff.fin_observation(d)
-    assert np.linalg.norm(obs) > 40 and obs[1] < 0
     noisy = d["Tail_top_2D"]["Noisy_GT"]
     assert noisy != gt and abs(noisy["u"] - gt["u"]) < 5
     # the 4 keypoints' noise does not depend on the fin being present
@@ -635,7 +597,7 @@ def test_viewer_scenario_doc_loads_and_noises_the_fin(viewer):
 
 def test_fix_flips_test4_frame_3086_on_its_own(viewer):
     # The reported frame (display 3086, index 3085; 0.75 px): solved inverted
-    # and hard-rejected. Alone -- no neighbour frames -- its fin fixes it.
+    # and hard-rejected. Alone -- no neighbour frames -- the up check fixes it.
     from viewer import load_scenario
     viewer._noise_seed = 0
     d = _test4_doc(viewer, load_scenario(TEST4), 3085, 0.75)
@@ -665,68 +627,18 @@ def _test4_solved(viewer, i):
 
 
 @pytest.mark.parametrize("i", [4900, 4903])
-def test_fin_fit_turns_the_fin_up_on_a_collapsed_span(viewer, i):
-    # TEST4 frames 4901 / 4904 (1-based): knife-edge wings, the solve
-    # collapses the 20 m span to ~3.5 m and leaves the fin pointing down.
-    # At that size there is no mirror branch; freeing the span (which the
-    # solver flagged unobservable) and fitting the fin puts it up.
-    import json
+def test_fix_flips_leaves_a_collapsed_span_frame_undecided(viewer, i):
+    # TEST4 frames 4901 / 4904 (1-based): knife-edge wings, the solve collapses
+    # the 20 m span to ~3.5 m. At that size there is no distinct mirror branch,
+    # so FixFlip leaves the frame undecided -- Rigid Refit, with the rigid span,
+    # gives it a mirror and the up check fixes it there (see test_rigid_refit).
     d = _test4_solved(viewer, i)
-    solved = ff._points(d).copy()
-    rej = copy.deepcopy(d["Rejection"])
-    L2_solved = ff._shape(solved)[1]
-    err0 = _rot_err(d)
-    assert rej["reject"] is False and rej["usable"]["L2"] is False
-    assert err0 > 60 and L2_solved < 4
+    assert ff._shape(ff._points(d))[1] < 4 and _rot_err(d) > 60
+    before = ff._points(d).copy()
     res = ff.fix_flips([d])
-    assert res["fin_fit_idx"] == [0] and res["fin_conflict_idx"] == []
-    assert res["switched_idx"] == [0] and res["n_unrejected"] == 0
-    b = d["Flip_fix"]
-    assert b["branch"] == "fin_fit" and b["decided_by"] == "fin"
-    assert b["fin_agrees"] is True and b["fin_fit"]["used"] is True
-    assert b["fin_cos"]["fin_fit"] > 0 > b["fin_cos"]["solved"]
-    L1, L2, al = ff._shape(ff._points(d))
-    assert L2_solved < L2 < 10 and L2 == pytest.approx(b["fin_fit"]["L2"])
-    assert L1 == pytest.approx(ff._shape(solved)[0])
-    assert _rot_err(d) < 40 and d["Rejection"] == rej
-    json.dumps(b)
-    # idempotent; disabled -> back to the reported fin conflict, solve kept
-    assert ff.fix_flips([d])["fin_fit_idx"] == [0]
-    res = ff.fix_flips([d], params={"fin_fit": False})
-    assert res["fin_conflict_idx"] == [0] and res["fin_fit_idx"] == []
-    assert np.allclose(ff._points(d), solved)
-    assert d["Flip_fix"]["fin_fit"] is None
-
-
-def test_viewer_fix_flip_reports_and_saves_the_fin_fit(viewer):
-    import json
-    d = _test4_solved(viewer, 4903)
-    _attach_scenario(viewer, [d])
-    viewer._on_fix_flip(None)
-    txt = viewer._status.get_text()
-    assert "1 refit to the fin with a free span (frames 1)" in txt
-    assert "contradict" not in txt
-    assert "FLIP FIXED (fin fit)" in \
-        viewer._reject_banner.get_text()
-    out = viewer._build_scenario_output()
-    assert out["flip_fix"]["fin_fit_ids"] == [0]
-    assert out["flip_fix"]["frames"][0]["fin_fit"]["used"] is True
-    json.dumps(out)
-
-
-def test_viewer_fix_flip_status_and_output_with_fin(viewer):
-    docs = _add_fin(_scenario(90, (8, 14), n=12))
-    for d in docs:
-        _inject_flip(d)
-    _attach_scenario(viewer, docs)
-    viewer._on_fix_flip(None)
-    txt = viewer._status.get_text()
-    assert "12/12 accepted + 0/0 rejected" in txt
-    assert "12/12 decided by the fin" in txt
-    assert "contradict" not in txt
-    out = viewer._build_scenario_output()
-    assert out["flip_fix"]["switched_ids"] == list(range(12))
-    assert out["flip_fix"]["frames"][0]["decided_by"] == "fin"
+    assert res["undecided_idx"] == [0] and res["switched_idx"] == []
+    assert d.get("Flip_fix") is None
+    assert np.array_equal(ff._points(d), before)
 
 
 # --------------------------------------------------------------------------- #
@@ -741,7 +653,7 @@ def _reject(d, hard, soft=("ROLL_UNOBSERVABLE",)):
 
 
 def test_fix_flips_unrejects_a_frame_rejected_for_its_flip():
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     _reject(docs[5], ["BODY_AXIS_FLIPPED", "FIT_INCONSISTENT"])
     solved_rej = copy.deepcopy(docs[5]["Rejection"])
@@ -787,7 +699,7 @@ def test_fix_flips_unrejects_a_frame_rejected_for_its_flip():
                                   ["NONPHYSICAL"],
                                   ["BODY_AXIS_FLIPPED", "BOUND_ACTIVE"]])
 def test_fix_flips_keeps_rejections_the_flip_did_not_cause(hard):
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     _reject(docs[5], hard)
     res = ff.fix_flips(docs)
@@ -797,7 +709,7 @@ def test_fix_flips_keeps_rejections_the_flip_did_not_cause(hard):
 
 
 def test_fix_flips_keeps_rejection_when_corrected_pose_fails_the_checks():
-    docs = _add_fin(_scenario(60, (20, 40), n=12))
+    docs = _scenario(60, (20, 40), n=12)
     _inject_flip(docs[5])
     _reject(docs[5], ["FIT_INCONSISTENT"])
     # the frame's own 40 m span is outside its L2 box
@@ -819,7 +731,7 @@ def test_fix_flips_keeps_rejection_when_corrected_pose_fails_the_checks():
 
 def test_viewer_fix_flip_unrejected_frame(viewer):
     import json
-    docs = _add_fin(_scenario(60, (20, 40), n=16))
+    docs = _scenario(60, (20, 40), n=16)
     _inject_flip(docs[5])
     _reject(docs[5], ["BODY_AXIS_FLIPPED", "FIT_INCONSISTENT"])
     _attach_scenario(viewer, docs)

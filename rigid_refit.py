@@ -29,12 +29,12 @@ same weighted reprojection + velocity-alignment residuals as
 solution. The fit becomes the frame's Computed
 solution (3D, reprojected 2D, Results). With the span fixed, the roll is
 observable again from the wing's image length and tilt -- up to the roll
-mirror: when the frame has an observed fin, the rigid fit's mirror (and
-head/tail turn) is fitted too and the frame's own fin picks the branch
-(``refit_frame``). FixFlip's held-size fits cannot do that for a frame whose
-own span collapsed (no distinct mirror with a 3 m wing); its free-span fin
-fit (``flip_fix.fin_fit``) only turns the fin up, about 30 deg off; with the
-rigid span the roll is right.
+mirror: the rigid fit's mirror is fitted too and the branch whose hypothetical
+fin points to camera-up is chosen (``flip_fix.fin_choice``, from the four
+keypoints alone; same as FixFlip). FixFlip's held-size fits cannot do that for
+a frame whose own span collapsed (no distinct mirror with a 3 m wing) -- it
+leaves such a frame undecided; with the rigid span the mirror is distinct and
+the up check gets the roll right.
 
 A hard-rejected frame is ACCEPTED when the rigid fit cures its rejection:
 every hard reason is one a free-size solve can cause (``flip_fix.
@@ -46,7 +46,7 @@ lists the cleared reasons; L1 / L2 / alpha unusable -- they are the
 estimate's, not this frame's). Accepted frames keep their Rejection (and so their usable
 flags) unchanged.
 
-Without a fin the fit is local: it keeps a flipped (inverted / head-tail)
+With only one branch (no distinct mirror) the fit is local: it keeps a flipped
 pose flipped. Run it after Fix Flip and before Filter All. It uses no future frame (and
 Fix Flip, before it, looks at each frame alone). Re-running it is idempotent:
 it first undoes any earlier refit (``doc["Rigid_refit"]["prev_P"]`` /
@@ -59,10 +59,9 @@ median for every frame): the filtered rotation
 error p99 / max went from 11.3 / 50.7 deg to 2.9 / 4.5 deg, with no frame
 above 20 deg (23 before). The knife-edge frames 3078 / 4902 / 6721 (1-based)
 went from 20 / 34 / 31 deg to under 1 deg (frames 4901 / 4904 -- span
-collapsed to 3.4 m, the fin against the solve -- leave Fix Flip ~31 deg off
-after its free-span fin fit and refit to 1.3 / 2.0 deg; with ``fin_fit`` off
-they need the refit's fin branch choice: without it they refit inverted
-and the filter max is 85 deg). All 94 rejected frames there
+collapsed to 3.4 m -- are left undecided by Fix Flip and need the refit's up
+branch choice: without it they refit inverted and the filter max is 85 deg).
+All 94 rejected frames there
 (BOUND_ACTIVE, some also L2_RANGE_NOT_MET) passed the check and were
 accepted. Per history window: see docs/log_changes.md.
 """
@@ -108,21 +107,20 @@ def undo_scenario(docs):
 def refit_frame(doc, geom, unreject=True):
     """Re-fit one frame's pose with geometry ``geom`` held fixed.
 
-    Seeded from the frame's current Computed rotation. When the frame has a
-    usable observed fin (``flip_fix.fin_observation``), the rigid fit's roll
-    mirror (and, nose against V, its head/tail turn) is fitted too and the
-    fin picks the branch, exactly as in FixFlip (``flip_fix.branch_fits`` /
-    ``fin_choice``, the frame's own fin only): with a span the frame could
+    Seeded from the frame's current Computed rotation. The rigid fit's roll
+    mirror is fitted too and the branch whose hypothetical fin points to
+    camera-up is chosen, exactly as in FixFlip (``flip_fix.branch_fits`` /
+    ``fin_choice``, the four keypoints alone): with a span the frame could
     not measure (knife-edge, collapsed to a few metres), FixFlip's own-size
-    fits have no distinct mirror (its free-span ``fin_fit`` only turns the
-    fin), so the rigid size is the first chance to tell the branches apart. On success the fit becomes the Computed solution
+    fits have no distinct mirror, so the rigid size is the first chance to tell
+    the branches apart. On success the fit becomes the Computed solution
     and ``doc["Rigid_refit"]`` = {"prev_P" (the keypoints before), "chi2",
     "rot_change_deg", "rejected", "unrejected", "geometry", "branch"
-    ("refit": the local fit, or "mirror" / "head_tail": the fin chose that
-    branch), "fin_cos" ({branch: cosine} or None)}, plus "unreject" (the
-    check's numbers) for a rejected frame and "prev_rejection" when it was
-    accepted. Returns the block, or None (the frame is left as it was) when
-    it has no full solution or the fit fails.
+    ("refit": the local fit, or "mirror" / "head_tail": the up check chose that
+    branch), "fin_cos" ({branch: camera-up fin alignment} or None)}, plus
+    "unreject" (the check's numbers) for a rejected frame and "prev_rejection"
+    when it was accepted. Returns the block, or None (the frame is left as it
+    was) when it has no full solution or the fit fails.
     """
     P0 = ff._points(doc)
     R0 = None if P0 is None else ff.body_rotation(P0)
@@ -136,20 +134,18 @@ def refit_frame(doc, geom, unreject=True):
     if R is None or not np.isfinite(chi2) or chi2 >= _CHI2_FAILED:
         return None
     branch, cos = "refit", None
-    o = ff.fin_observation(doc)
-    if o is not None and np.linalg.norm(o) >= ff.FLIP_PARAMS["fin_min_px"]:
-        try:
-            br = ff.branch_fits(doc, geom, P=P)
-        except (ValueError, np.linalg.LinAlgError):
-            br = []
-        br = [b for b in br if b[1] < _CHI2_FAILED]
-        if br:
-            c, cos = ff.fin_choice(doc, br)
-            if cos is not None:
-                cos = {("refit" if b[3] == "solved" else b[3]): float(x)
-                       for b, x in zip(br, cos)}
-            if c:                       # an alternative branch: switch to it
-                P, chi2, R, branch = br[c]
+    try:
+        br = ff.branch_fits(doc, geom, P=P)
+    except (ValueError, np.linalg.LinAlgError):
+        br = []
+    br = [b for b in br if b[1] < _CHI2_FAILED]
+    if br:
+        c, cos = ff.fin_choice(doc, br)
+        if cos is not None:
+            cos = {("refit" if b[3] == "solved" else b[3]): float(x)
+                   for b, x in zip(br, cos)}
+        if c:                       # an alternative branch: switch to it
+            P, chi2, R, branch = br[c]
     rej = doc.get("Rejection") or {}
     rejected = bool(rej.get("reject"))
     block = {"prev_P": P0.tolist(), "chi2": float(chi2),

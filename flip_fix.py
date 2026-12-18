@@ -31,47 +31,30 @@ than ``min_branch_sep_deg`` away.
 
 Decision, per frame, in this order:
 
-1. The observed fin (primary). When the frame carries a 2D ``tail_top``
-   keypoint (``doc["Tail_top_2D"]``, the fin tip; TEST4-style scenarios), each
-   branch predicts which way the fin points in the image: the up-vector
-   cross(right wing - left wing, nose - tail) projected at the tail. The
-   flipped branches predict it reversed (the mirror and the head/tail turn
-   both negate the up-vector's image direction). The branch whose prediction
-   best matches the observed tail -> tail_top pixel vector is chosen, when the
-   fin is at least ``fin_min_px`` long and the best cosine beats the next by
-   ``fin_min_cos_gap``. There is no "upright" prior: the fin is an
-   observation, so an aircraft that really flies inverted (fin observed
-   pointing down) stays inverted. It is exactly at knife-edge, where the four
-   keypoints cannot tell the branches apart, that the fin lies in the image
-   plane and is most visible.
-   Free-span fin fit (fallback, ``fin_fit``). When every branch's fin points
-   AGAINST the observed one and the solver flagged the frame's span as
-   unmeasured (its ``usable.L2`` is False: L2_UNOBSERVABLE, or rejected), the
-   held size is itself the problem: at knife-edge the solve can collapse the
-   span (TEST4: 3.5 m for a 20 m aircraft) and at that size the four keypoints
-   allow ONE pose, fin down -- there is no mirror to switch to. ``fin_fit``
-   then refits the pose with L2 FREE (log-bounded by L2_min/max,
-   plausible_L_min/max and ratio_max; L1 and alpha held) and the fin angle as
-   one more residual, weighted like a keypoint of the fin's length, from 8
-   roll seeds about the body axis. It is taken (branch ``"fin_fit"``) when its
-   fin agrees (cosine > 0, beating the best held-size branch by
-   ``fin_min_cos_gap``) and its chi-square passes the frame's own threshold.
-   It only turns the fin the observed way; the image fin fixes the sign of
-   the up-vector, not the roll angle, so the pose can stay tens of degrees
-   off and its span stays unusable -- the true roll needs the true span
-   (Rigid Refit). The frame keeps the solver's Rejection (no un-rejection).
-   A frame whose span WAS measured never gets a fin fit: a fin against a
-   well-observed pose is more likely mislabelled.
-2. The velocity. Without a usable fin, a solved nose that points against V
-   (the solver's BODY_AXIS_FLIPPED test, 100% precision) is turned to the
-   head/tail branch.
+1. The velocity (the nose). A solved nose that points against V (the solver's
+   BODY_AXIS_FLIPPED test, 100% precision) is turned to the head/tail branch.
+   The four keypoints fix the body axis up to this 180 deg turn; the velocity
+   resolves it.
+2. The hypothetical fin (the roll). With the nose settled, the roll mirror is
+   resolved from the 3D solution alone: each branch's hypothetical vertical
+   stabilizer is the aircraft up-vector cross(right wing - left wing,
+   nose - tail) -- the third column of ``body_rotation``, from the four
+   keypoints, no fin keypoint. The branch whose fin points toward CAMERA-UP
+   (-Y) is chosen (``fin_up_score``), when it beats the next by
+   ``fin_min_up_gap`` and its fin is clearly up. This is the "upright" prior:
+   an aircraft flies with its stabilizer toward the sky, so the branch with the
+   fin down is the knife-edge inverted solve. (An aircraft that truly flies
+   inverted would be mis-corrected -- out of scope; the trajectories here stay
+   within ~13 deg of camera-up.) The mirror and the head/tail turn both reverse
+   the up-vector, so the two roll branches are cleanly separated (~+/-1).
 3. Otherwise the frame is UNDECIDED: it keeps the solver's solution and gets
-   no block (``undecided_idx``). Without a fin nothing in a single frame tells
-   the knife-edge roll mirror apart.
+   no block (``undecided_idx``). This happens only when there is no distinct
+   mirror branch to switch to (e.g. a knife-edge solve whose span collapsed);
+   Rigid Refit, with a causal span, gives it a mirror and the up check decides
+   it there.
 
-A switched frame gets its chosen branch's pose-only solution (its own size;
-for ``"fin_fit"`` the fitted span) as its new Computed solution, with the
-Computed 2D / Results refreshed. All
+A switched frame gets its chosen branch's pose-only solution (its own size)
+as its new Computed solution, with the Computed 2D / Results refreshed. All
 other frames keep their solve untouched. A switched hard-rejected frame is
 ACCEPTED when the flip was the cause of its rejection: every hard reason is
 one a branch switch WITH AN UNCHANGED SIZE can cure (FIX_FLIP_CURABLE:
@@ -91,17 +74,14 @@ the solver's own output, kept in
 ``["solved_rejection"]`` for un-rejected ones). A re-solve clears
 ``doc["Flip_fix"]``.
 
-Evidence (TEST4, 7121 frames, 2D noise only, 0.75 / 1.5 / 4 px): the fin
-decides every frame and leaves none inverted (6+2, 9+3 and 23+14
-accepted+rejected inverted frames before). A knife-edge frame whose own span
-collapsed (~3 m) has no distinct mirror at that size; its fin contradicts the
-held-size solve. On the 3.375 px / 3 deg run (frames 4901 / 4904, 1-based)
-the free-span fin fit turns the fin up (rotation error 84.5 / 99.9 ->
-31.1 / 31.4 deg, L2 3.5 -> 5.0 m) and no frame is left with a fin conflict;
-Rigid Refit, with the rigid span, then brings them to 1.3 / 2.0 deg. With
-``fin_fit`` off the frames are reported in ``fin_conflict_idx`` and Rigid
-Refit's fin picks the branch instead (same final result). For the whole
-pipeline see docs/log_changes.md.
+Evidence (TEST4, 7121 frames): the up check leaves no frame inverted -- it
+flips the knife-edge frames the solver settled with the fin down (50 roll
+mirrors on the 6 px / 4 deg run) and leaves the correctly-solved frames alone
+(the earlier observed-fin rule wrongly flipped one upright frame whose tail
+keypoint was a gross outlier). A knife-edge frame whose own span collapsed has
+no distinct mirror at that size, so FixFlip leaves it undecided; Rigid Refit,
+with the rigid span, gives it a mirror and the up check decides it there. For
+the whole pipeline see docs/log_changes.md.
 """
 import numpy as np
 from scipy.optimize import least_squares
@@ -115,13 +95,9 @@ import joint_solver as js           # noqa: E402  (docs/joint_solver.py)
 # Branch-selection constants (not user parameters).
 FLIP_PARAMS = {
     "min_branch_sep_deg": 30.0, # a mirror fit closer than this is no alternative
-    "fin_min_px": 5.0,          # shorter observed fins (tail -> tail_top) are ignored
-    "fin_min_cos_gap": 0.5,     # the fin decides only if its best branch wins by this
+    "fin_min_up_gap": 0.3,      # the up branch wins only if it beats the next by this
     "unreject": True,           # accept a fixed rejected frame whose rejection was the flip
-    "fin_fit": True,            # fin against every branch, span unmeasured: free-span fin fit
 }
-# Roll seeds (about the body axis) of the free-span fin fit.
-FIN_FIT_SEEDS_DEG = (0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0)
 
 # Hard rejection reasons a wrong branch / free size can cause: the inverted /
 # head-tail pose misfits the data (FIT_INCONSISTENT), drives the size to a
@@ -401,184 +377,48 @@ def branch_fits(doc, geom, min_sep_deg=FLIP_PARAMS["min_branch_sep_deg"],
 
 
 # --------------------------------------------------------------------------- #
-# Per-frame decision from the observed fin (tail -> tail_top)
+# Per-frame decision from the hypothetical fin (which way it points vs camera-up)
 # --------------------------------------------------------------------------- #
-def fin_observation(doc):
-    """The observed tail -> tail_top pixel vector (same 2D source the frame was
-    solved from), or None when the frame carries no fin keypoint."""
-    blk = doc.get("Tail_top_2D")
-    if not blk:
-        return None
-    src = "Noisy_GT" if algo.algo_params(doc)["input_noisy"] else "GT"
-    top = blk.get(src)
-    tail = (doc["Coordinates_2D"].get("p1_tail") or {}).get(src)
-    if top is None or tail is None:
-        return None
-    return np.array([top["u"] - tail["u"], top["v"] - tail["v"]], dtype=float)
+def fin_up_score(P):
+    """Camera-up (-Y) alignment of pose ``P``'s hypothetical vertical
+    stabilizer, from the four keypoints alone.
 
-
-def fin_direction_px(doc, P):
-    """Image direction (unit, pixels) of keypoints P's fin at the tail.
-
-    The fin is the aircraft's up-vector cross(right wing - left wing,
-    nose - tail) (viewer's right-handed Y-down camera frame), projected at the
-    tail point; None when degenerate.
+    The fin is the aircraft up-vector cross(right wing - left wing,
+    nose - tail) -- the third column of ``body_rotation`` (right-handed Y-down
+    camera frame). Returns its camera-up component: +1 the fin points to
+    camera-up (upright), -1 inverted; None when degenerate.
+    ``P`` = (tail, nose, left wing, right wing).
     """
-    P = np.asarray(P, dtype=float)
-    n = np.cross(P[3] - P[2], P[1] - P[0])
-    nn = np.linalg.norm(n)
-    if nn < 1e-12:
-        return None
-    h = 1e-3 * max(np.linalg.norm(P[0]), 1.0)
-    fx, fy, cx, cy = aio.camera_intrinsics(doc["Camera_parameters"])
-    d = (aio.project_pixel(P[0] + h * n / nn, fx, fy, cx, cy)
-         - aio.project_pixel(P[0], fx, fy, cx, cy))
-    nd = np.linalg.norm(d)
-    return None if nd < 1e-12 else d / nd
+    R = body_rotation(P)
+    return None if R is None else float(-R[1, 2])   # camera Y is down
 
 
 def fin_choice(doc, branches, params=None):
-    """Pick frame ``doc``'s branch from its observed fin alone.
+    """Pick frame ``doc``'s branch by which way its hypothetical fin points.
 
-    Returns (choice, cos): ``cos[k]`` is the cosine between branch k's
-    predicted fin direction and the observed one (None without a usable
-    observation); ``choice`` is the best branch, or None (undecided) when the
-    fin is shorter than ``fin_min_px`` or the best branch does not beat the
-    next by ``fin_min_cos_gap``.
+    Stateless and per frame: each branch's fin (``fin_up_score``, from its four
+    keypoints -- no fin keypoint, no other frame) is scored by how much it
+    points toward camera-up, and the branch pointing up is chosen (an upright
+    aircraft flies with its stabilizer toward the sky). ``doc`` is unused; kept
+    for the call signature shared with Rigid Refit.
+
+    Returns (choice, up): ``up[k]`` is branch k's camera-up fin alignment in
+    [-1, 1]; ``choice`` is the branch whose fin points up, or None (undecided)
+    when no branch's fin clearly points up or the best does not beat the next
+    by ``fin_min_up_gap``.
     """
     p = dict(FLIP_PARAMS)
     p.update(params or {})
-    o = fin_observation(doc)
-    if o is None or not branches or np.linalg.norm(o) < p["fin_min_px"]:
+    if not branches:
         return None, None
-    o = o / np.linalg.norm(o)
-    cos = []
-    for b in branches:
-        f = fin_direction_px(doc, b[0])
-        cos.append(0.0 if f is None else float(f @ o))
-    order = np.argsort(cos)[::-1]
-    if len(cos) > 1 and cos[order[0]] - cos[order[1]] < p["fin_min_cos_gap"]:
-        return None, cos
-    return int(order[0]), cos
-
-
-def span_unmeasured(doc):
-    """True when the solver's own verdict says the frame did not measure its
-    span (``Rejection.usable["L2"]`` False: L2_UNOBSERVABLE, or a hard
-    rejection). A frame without a verdict (non-joint methods) counts as
-    measured."""
-    u = (solved_rejection(doc) or {}).get("usable")
-    return u is not None and u.get("L2") is False
-
-
-def _span_bounds(p, L1):
-    """(lo, hi) of the span L2 at body length ``L1`` under the algorithm
-    parameters ``p``: the L2 and plausible boxes (each binding only with both
-    ends set, as in ``main.solve_document``) and ``ratio_max``."""
-    lo, hi = [], []
-    for a, b in (("L2_min", "L2_max"), ("plausible_L_min", "plausible_L_max")):
-        if p.get(a) is not None and p.get(b) is not None:
-            lo.append(float(p[a]))
-            hi.append(float(p[b]))
-    if p.get("ratio_max") is not None:
-        lo.append(L1 / p["ratio_max"])
-        hi.append(L1 * p["ratio_max"])
-    return (max(lo) if lo else 1e-2 * L1), (min(hi) if hi else 1e2 * L1)
-
-
-def fin_fit(doc, geom, P=None):
-    """Free-span pose fit of frame ``doc`` that also fits its observed fin.
-
-    FixFlip's fallback (``fix_frame``) for a frame whose fin contradicts every
-    own-size branch while its span was not measured (``span_unmeasured``):
-    a knife-edge solve whose span collapsed has a single own-size pose, with
-    the fin on the wrong side. Free: rotation, the bearing of the range
-    reference point (|t| = range) and the span L2, within the frame's size
-    bounds (``_span_bounds``); L1 and alpha stay at ``geom`` (the frame's
-    own). Residuals: the ``joint_solver`` ones (``pose_residuals``) plus the
-    angle between the predicted fin image direction (``fin_direction_px``)
-    and the observed tail -> tail_top vector, with std sqrt(2) sigma_px /
-    |fin| (two noisy pixels; the frame's ``sigma_px``). Seeded from ``P``
-    (default: the solver's solution) rolled about its body axis by each of
-    ``FIN_FIT_SEEDS_DEG``; the lowest chi2 wins. Uses the frame alone.
-
-    Returns (P (4,3), chi2, info {"L2", "chi2", "dof", "chi2_threshold",
-    "fin_cos"}) -- dof = 2 per counted keypoint + 2 (V) + 1 (fin) - 6
-    unknowns, ``chi2_threshold`` the frame's chi-square test at its
-    ``p_value`` (None when dof <= 0), ``fin_cos`` the fitted pose's fin
-    cosine -- or None without an observed fin or when every fit fails.
-    """
-    o = fin_observation(doc)
-    on = None if o is None else float(np.linalg.norm(o))
-    if not on:
-        return None
-    o = o / on
-    P = solved_points(doc) if P is None else np.asarray(P, dtype=float)
-    R_sol = body_rotation(P)
-    if R_sol is None:
-        return None
-    p = algo.algo_params(doc)
-    inp = solver_inputs(doc)
-    L1, al = geom["L1"], geom["alpha"]
-    lo, hi = _span_bounds(p, L1)
-    if not 0.0 < lo < hi:
-        return None
-    inv_s = on / (np.sqrt(2.0) * p["sigma_px"])
-    bad = np.full(12, 1e6)
-
-    def f(x):
-        g = {"L1": L1, "L2": float(np.exp(x[5])), "alpha": al}
-        r = pose_residuals(inp, g)(x[:5])
-        if np.all(r == 1e6):                    # behind the camera
-            return bad
-        fd = fin_direction_px(doc, _pose_points(x, inp, g))
-        if fd is None:
-            return bad
-        ang = np.arctan2(fd[0] * o[1] - fd[1] * o[0], fd @ o)
-        return np.r_[r, ang * inv_s]
-
-    uv = inp["uv"]
-    uv_ref = (0.5 * (uv[0] + uv[1]) if inp["ref"] == "body_center"
-              else uv[0] + al * (uv[1] - uv[0]))
-    x_lo = np.r_[np.full(5, -np.inf), np.log(lo)]
-    x_hi = np.r_[np.full(5, np.inf), np.log(hi)]
-    l2_0 = np.log(np.clip(geom["L2"], lo, hi))
-    best = None
-    for deg in FIN_FIT_SEEDS_DEG:
-        R0 = R_sol @ Rot.from_euler("y", deg, degrees=True).as_matrix()
-        x0 = np.r_[Rot.from_matrix(R0).as_rotvec(), uv_ref, l2_0]
-        try:
-            sol = least_squares(f, x0, bounds=(x_lo, x_hi), method="trf",
-                                x_scale="jac")
-        except (ValueError, np.linalg.LinAlgError):
-            continue
-        c = 2.0 * float(sol.cost)
-        if np.isfinite(c) and c < 1e10 and (best is None or c < best[1]):
-            best = (sol.x, c)
-    if best is None:
-        return None
-    x, c = best
-    g = {"L1": L1, "L2": float(np.exp(x[5])), "alpha": al}
-    Pf = _pose_points(x, inp, g)
-    fd = fin_direction_px(doc, Pf)
-    dof = int(2 * np.sum(inp["w"] > js._W_COUNT) + 2 + 1 - 6)
-    thr = float(js._chi2.ppf(1.0 - p["p_value"], dof)) if dof > 0 else None
-    return Pf, c, {"L2": g["L2"], "chi2": c, "dof": dof,
-                   "chi2_threshold": thr,
-                   "fin_cos": 0.0 if fd is None else float(fd @ o)}
-
-
-def fin_fit_ok(info, best_cos, params=None):
-    """May the fin fit ``info`` (``fin_fit``) replace a frame whose best
-    own-size branch has fin cosine ``best_cos``? Its fin must agree (cosine
-    > 0) and beat ``best_cos`` by ``fin_min_cos_gap``, and its chi2 must pass
-    the frame's chi-square test."""
-    p = dict(FLIP_PARAMS)
-    p.update(params or {})
-    return (info["fin_cos"] > 0.0
-            and info["fin_cos"] - best_cos >= p["fin_min_cos_gap"]
-            and info["chi2_threshold"] is not None
-            and info["chi2"] <= info["chi2_threshold"])
+    up = [(-1.0 if (s := fin_up_score(b[0])) is None else s) for b in branches]
+    order = np.argsort(up)[::-1]
+    best = int(order[0])
+    if up[best] <= 0.0:                      # even the best branch's fin is down
+        return None, up
+    if len(up) > 1 and up[best] - up[order[1]] < p["fin_min_up_gap"]:
+        return None, up
+    return best, up
 
 
 def unreject_check(doc, P, chi2, geom, rej=None, curable=FLIP_CURABLE):
@@ -659,35 +499,22 @@ def fix_frame(doc, params=None):
     if not branches:
         _clear(doc)
         return None
-    choice, cos = fin_choice(doc, branches, p)
-    decided_by = "fin"
-    fin_info = None
-    if (cos is not None and max(cos) <= 0.0 and p["fin_fit"]
-            and span_unmeasured(doc)):
-        # The fin contradicts every own-size branch and the span was not
-        # measured: free the span and fit the fin too (``fin_fit``).
-        try:
-            fit = fin_fit(doc, geom, P)
-        except (ValueError, np.linalg.LinAlgError):
-            fit = None
-        if fit is not None:
-            fin_info = dict(fit[2], used=fin_fit_ok(fit[2], max(cos), p))
-            if fin_info["used"]:
-                branches = branches + [(fit[0], fit[1], body_rotation(fit[0]),
-                                        "fin_fit")]
-                cos = cos + [fin_info["fin_cos"]]
-                choice = len(branches) - 1
-    if choice is None:
-        kinds = [b[3] for b in branches]
-        R_sol = body_rotation(P)
-        if "head_tail" in kinds and R_sol[:, 1] @ solver_inputs(doc)["V"] <= 0:
-            choice, decided_by = kinds.index("head_tail"), "velocity"
+    kinds = [b[3] for b in branches]
+    # 1. the nose (velocity): a solved nose against V is turned to the head/tail
+    #    branch (the solver's BODY_AXIS_FLIPPED test, 100% precision).
+    if ("head_tail" in kinds
+            and body_rotation(P)[:, 1] @ solver_inputs(doc)["V"] <= 0):
+        choice, cos, decided_by = kinds.index("head_tail"), None, "velocity"
+    else:
+        # 2. the roll: the branch whose hypothetical fin points to camera-up.
+        choice, cos = fin_choice(doc, branches, p)
+        decided_by = "fin"
     if choice is None:
         _clear(doc)
         return "undecided"
     rejected = bool((solved_rejection(doc) or {}).get("reject"))
     _apply(doc, branches, choice, geom, rejected, decided_by, cos,
-           p["unreject"], fin_info)
+           p["unreject"])
     return doc["Flip_fix"]
 
 
@@ -697,26 +524,19 @@ def fix_flips(docs, params=None, progress=None):
 
     ``params`` overrides of ``FLIP_PARAMS``, ``progress(k, n)`` an optional
     callback per frame. No frame looks at any other. Every frame with a
-    solution (accepted or hard-rejected) is decided by its own observed fin
-    when it has a usable one (``fin_choice``), else by its velocity (a nose
-    against V is turned to the head/tail branch); otherwise it is undecided
-    and keeps its solve (no block). Writes ``doc["Flip_fix"]`` on each
-    decided frame: {"switched", "branch" ("solved" / "mirror" /
-    "head_tail" / "fin_fit"), "decided_by" ("fin" / "velocity"), "fin_cos"
-    ({branch: cosine} or None), "fin_agrees" (the chosen branch's fin
-    matches the observed one; None without one), "rejected" (True:
-    hard-rejected by the solver), "chi2_solved", "chi2_mirror" /
-    "chi2_head_tail" / "chi2_fin_fit" (None without that alternative),
-    "fin_fit" (the free-span fin fit's {"L2", "chi2", "dof",
-    "chi2_threshold", "fin_cos", "used"} when one was tried, else None),
-    "geometry" (the frame's own size, held fixed in the branch fits), and
-    "solved_P" (the solver's own keypoints) when switched}.
+    solution (accepted or hard-rejected) is decided by its velocity (a nose
+    against V is turned to the head/tail branch), else by which way its
+    hypothetical fin points (``fin_choice``: the branch whose fin points toward
+    camera-up); otherwise it is undecided and keeps its solve (no block).
+    Writes ``doc["Flip_fix"]`` on each decided frame: {"switched", "branch"
+    ("solved" / "mirror" / "head_tail"), "decided_by" ("fin" / "velocity"),
+    "fin_cos" ({branch: camera-up fin alignment} or None, for a velocity
+    decision), "fin_agrees" (the chosen branch's fin points up; None for a
+    velocity decision), "rejected" (True: hard-rejected by the solver),
+    "chi2_solved", "chi2_mirror" / "chi2_head_tail" (None without that
+    alternative), "geometry" (the frame's own size, held fixed in the branch
+    fits), and "solved_P" (the solver's own keypoints) when switched}.
     A switched frame's Computed 3D / 2D / Results become the chosen branch.
-    When the fin contradicts every own-size branch of a frame whose span was
-    not measured (``span_unmeasured``), the free-span fin fit (``fin_fit``)
-    is the branch if ``fin_fit_ok`` (``params["fin_fit"]``); such a frame
-    keeps the solver's Rejection (its span is a by-product of the fin, not a
-    measurement).
     A switched hard-rejected frame is accepted ("unrejected": True) when the
     flip was the cause of its rejection (``unreject_check`` with
     ``FIX_FLIP_CURABLE``; ``params["unreject"]``): its Rejection becomes an
@@ -731,8 +551,7 @@ def fix_flips(docs, params=None, progress=None):
     "n_unrejected", "n_fin", "n_velocity" (frames decided by their fin / by
     their velocity), "n_undecided", "switched_idx" (accepted and rejected),
     "unrejected_idx", "undecided_idx", "fin_conflict_idx" (frames whose
-    chosen branch still contradicts the observed fin), "n_fin_fit",
-    "fin_fit_idx" (frames switched to the free-span fin fit), "params"}.
+    chosen branch's fin still points down), "params"}.
 
     An earlier Rigid Refit (``rigid_refit``) is undone first: FixFlip
     decides from the solver's own solutions, so run Rigid Refit again
@@ -747,8 +566,7 @@ def fix_flips(docs, params=None, progress=None):
                "n_switched_rejected": 0, "n_unrejected": 0, "n_fin": 0,
                "n_velocity": 0, "n_undecided": 0, "switched_idx": [],
                "unrejected_idx": [], "undecided_idx": [],
-               "fin_conflict_idx": [], "n_fin_fit": 0, "fin_fit_idx": [],
-               "params": p}
+               "fin_conflict_idx": [], "params": p}
     todo = set(idx) | set(rej)
     n_fit = len(todo)
     k = 0
@@ -774,17 +592,14 @@ def fix_flips(docs, params=None, progress=None):
             summary["unrejected_idx"].append(i)
         if b["fin_agrees"] is False:
             summary["fin_conflict_idx"].append(i)
-        if b["branch"] == "fin_fit":
-            summary["fin_fit_idx"].append(i)
     summary["n_switched"] = len(summary["switched_idx"])
     summary["n_unrejected"] = len(summary["unrejected_idx"])
     summary["n_undecided"] = len(summary["undecided_idx"])
-    summary["n_fin_fit"] = len(summary["fin_fit_idx"])
     return summary
 
 
 def _apply(d, branches, s, geom, rejected, decided_by="fin", cos=None,
-           unreject=True, fin_info=None):
+           unreject=True):
     """Write frame ``d``'s FixFlip result (branch ``s`` of ``branches``);
     returns True when the frame is switched to an alternative branch."""
     P_solved = solved_points(d)
@@ -800,8 +615,6 @@ def _apply(d, branches, s, geom, rejected, decided_by="fin", cos=None,
              "chi2_solved": branches[0][1],
              "chi2_mirror": chi2.get("mirror"),
              "chi2_head_tail": chi2.get("head_tail"),
-             "chi2_fin_fit": chi2.get("fin_fit"),
-             "fin_fit": None if fin_info is None else dict(fin_info),
              "geometry": dict(geom)}
     was_switched = bool((d.get("Flip_fix") or {}).get("switched"))
     if s > 0:
@@ -810,9 +623,7 @@ def _apply(d, branches, s, geom, rejected, decided_by="fin", cos=None,
     elif was_switched:
         algo.store_computed(d, P_solved)        # undo an earlier switch
     d["Rejection"] = rej_solved                 # the solver's (undo an un-reject)
-    # A fin fit changed the (unmeasured) span: its frame keeps the solver's
-    # verdict; Rigid Refit, with the causal size, may accept it.
-    if rejected and s > 0 and branches[s][3] != "fin_fit":
+    if rejected and s > 0:
         ok, chk = unreject_check(d, branches[s][0], branches[s][1], geom,
                                  rej=rej_solved, curable=FIX_FLIP_CURABLE)
         block["unreject"] = chk
