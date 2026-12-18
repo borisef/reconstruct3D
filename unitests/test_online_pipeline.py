@@ -119,3 +119,26 @@ def test_online_is_causal_prefix_stable():
             assert np.allclose(ff_["xyz"], fs["xyz"], atol=1e-9, rtol=0)
             assert np.allclose(ff_["coords_3d"]["P1_tail"],
                                fs["coords_3d"]["P1_tail"], atol=1e-9, rtol=0)
+
+
+# ── causal temporal outlier detection + drop ──────────────────────────────────
+
+def test_online_temporal_outlier_detection_and_drop():
+    from online_pipeline import OnlineTracker
+    docs = _scenario(n=20, sigma_px=1.0)
+    g = docs[10]["Coordinates_2D"]["p2_nose"]["GT"]        # gross outlier at frame 10
+    docs[10]["Coordinates_2D"]["p2_nose"]["Noisy_GT"] = aio.vec2(
+        np.array([g["u"], g["v"]]) + np.array([40.0, 0.0]))
+    ap = dict(ALGO, temporal_outliers=True, sigma_px=1.0, temporal_outlier_sigma=6.0)
+    OnlineTracker(algo_params=ap).run(docs)
+    assert docs[10]["Temporal_outliers_2D"] == ["p2_nose"]
+    assert all(docs[i].get("Temporal_outliers_2D") == [] for i in range(20) if i != 10)
+    # the flagged keypoint was dropped from that frame's solve (dof falls to 0)
+    assert docs[10]["Rejection"]["dof"] == 0
+
+
+def test_online_temporal_outliers_off_by_default():
+    from online_pipeline import OnlineTracker
+    docs = _scenario(n=6)
+    OnlineTracker(algo_params=ALGO).run(docs)
+    assert all("Temporal_outliers_2D" not in d for d in docs)

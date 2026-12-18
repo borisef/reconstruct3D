@@ -278,7 +278,7 @@ def test_new_algo_params_in_defaults():
     # Every joint-constrained knob is carried in the parameter schema.
     for k in ("sigma_px", "sigma_V_deg", "ratio_max", "alpha_min", "alpha_max",
               "L1_min", "L2_max", "loss", "f_scale", "outlier_mode", "outlier_sigma",
-              "p_value", "cond_max",
+              "temporal_outliers", "temporal_outlier_sigma", "p_value", "cond_max",
               "gate_px", "gate_angle_min_deg", "gate_angle_max_deg",
               "gate_sigma_alpha", "plausible_L_min", "plausible_L_max"):
         assert k in DEFAULT_ALGO_PARAMS, k

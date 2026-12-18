@@ -31,6 +31,7 @@ import main as algo
 import flip_fix as ff
 import reconstruction_utils as ru
 import rigid_refit as rr
+import temporal_outliers as to
 import trajectory_filter as tf
 
 # Reused, unchanged, from the batch filter (single source of truth for the math).
@@ -571,6 +572,16 @@ class OnlineTracker:
         # Filter in a gimbal-stabilized world frame (undo a re-pointing camera),
         # matching the batch Filter All. Per frame, None when off or no pose.
         self.stabilize = bool((algo_params or {}).get("use_stabilizer_filter"))
+        # Causal 2D temporal outlier detector (drops a keypoint that jumps for one
+        # frame; see temporal_outliers). Off unless enabled in the algo params.
+        ap = algo_params or {}
+        self.detect_temporal_outliers = bool(ap.get("temporal_outliers", False))
+        self.outlier_detector = (
+            to.CausalKeypoint2DOutlierDetector(
+                sigma_px=float(ap.get("sigma_px", 1.0)),
+                threshold_sigma=float(ap.get("temporal_outlier_sigma", 6.0)),
+                n_keypoints=len(aio.KEYPOINTS_2D))
+            if self.detect_temporal_outliers else None)
         self.flip_params = dict(ff.FLIP_PARAMS)
         self.geom = _RunningGeometry(self.fp["refit_history_frames"],
                                      rr.REFIT_PARAMS["min_usable"])
@@ -644,6 +655,14 @@ class OnlineTracker:
         if self.track_wing is None:         # fixed for the run, from the 1st frame
             self.track_wing = _tracks_wing_center([doc])
             self.filt = OnlineFilter(self.fp, self.track_wing)
+
+        # 0. temporal outlier detection (causal): flag gross 2D keypoint jumps so
+        # the solve drops them (see solve_document / temporal_outliers).
+        if self.outlier_detector is not None:
+            source = "Noisy_GT" if (self.ap or {}).get("input_noisy", True) else "GT"
+            mask = self.outlier_detector.update(self.i, to._kp_px(doc, source))
+            doc["Temporal_outliers_2D"] = [aio.KEYPOINTS_2D[j]
+                                           for j in range(len(mask)) if mask[j]]
 
         # 1. solve this frame
         try:

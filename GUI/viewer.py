@@ -2509,6 +2509,7 @@ class AircraftViewer:
             ("ratio_max", "Max L1/L2 ratio k (blank=off)"),
             ("f_scale", "Robust loss f_scale [sigma]"),
             ("outlier_sigma", "Outlier drop sigma"),
+            ("temporal_outlier_sigma", "Temporal outlier sigma"),
             ("alpha_min", "alpha min"),
             ("alpha_max", "alpha max"),
             ("L1_min", "L1 min [m] (blank=off)"),
@@ -2552,12 +2553,20 @@ class AircraftViewer:
         omode.grid(row=rloss + 1, column=1, sticky="w", pady=(4, 0))
         omode.set(cur.get("outlier_mode", "flag"))
 
+        # Causal multi-frame 2D outlier detection (Solve Full): drops a keypoint
+        # that jumps for one frame. The reliable detector (~99% recall on TEST4).
+        temporal = tk.BooleanVar(win, bool(cur.get("temporal_outliers", False)))
+        ttk.Checkbutton(jf, text="Temporal outlier detection (multi-frame)",
+                        variable=temporal) \
+            .grid(row=rloss + 2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
         result = {}
 
         def _ok():
             params = {"input_noisy": bool(noisy.get()),
                       "use_stabilizer_filter": bool(stabilize.get()),
                       "outlier_mode": omode.get(),
+                      "temporal_outliers": bool(temporal.get()),
                       "head_tail_solution": combo.get(),
                       "velocity_source": vel.get(),
                       "range_reference": rref.get(),
@@ -2942,26 +2951,30 @@ class AircraftViewer:
         if self.show_legends:
             self._draw_legends()
 
-    def _detected_outlier_el(self):
-        """The keypoint the solver flagged this frame (Rejection.outlier_idx), or
-        None. A result of the solve, not the injected ground truth."""
+    def _detected_outlier_els(self):
+        """Keypoints flagged as outliers this frame (a solve result, not the
+        injected truth): the causal temporal detections (Temporal_outliers_2D) plus
+        the single-frame solver's best guess (Rejection.outlier_idx)."""
+        rev = {v: k for k, v in ELEMENT_2D.items()}
+        els = [rev[n] for n in (self.doc.get("Temporal_outliers_2D") or [])
+               if n in rev]
         rej = self.doc.get("Rejection")
         oi = None if not rej else rej.get("outlier_idx")
-        if oi is None or not (0 <= oi < len(KEYPOINTS)):
-            return None
-        return KEYPOINTS[oi]
+        if oi is not None and 0 <= oi < len(KEYPOINTS) and KEYPOINTS[oi] not in els:
+            els.append(KEYPOINTS[oi])
+        return els
 
     def _draw_detected_outlier_2d(self, ax, source="Noisy_GT"):
-        """Red X over the solver-flagged outlier keypoint, on its measured pixel.
-        Gated on the keypoint's Computed visibility so it toggles with Computed."""
-        el = self._detected_outlier_el()
-        if el is None or not self._is_visible(el, "2D", "Computed"):
-            return
-        p = self.point2d(el, source)
-        if p is None:
-            p = self.point2d(el, "GT")
-        if p is not None:
-            self._draw_outlier_x(ax, p)
+        """Red X over each flagged outlier keypoint, on its measured pixel. Gated on
+        the keypoint's Computed visibility so it toggles with Computed."""
+        for el in self._detected_outlier_els():
+            if not self._is_visible(el, "2D", "Computed"):
+                continue
+            p = self.point2d(el, source)
+            if p is None:
+                p = self.point2d(el, "GT")
+            if p is not None:
+                self._draw_outlier_x(ax, p)
 
     @staticmethod
     def _draw_outlier_x(ax, p):
@@ -3138,11 +3151,10 @@ class AircraftViewer:
                 ax.plot([ref[0], p[0]], [ref[1], p[1]], color=SCN_COMPUTED,
                         lw=0.8, linestyle=":", zorder=1)
 
-        # Red X over the keypoint the SOLVER flagged as an outlier (Rejection
-        # .outlier_idx), on its measured pixel. This is the Computed result; the
-        # results view always shows Computed, so no extra visibility gate here.
-        el = self._detected_outlier_el()
-        if el is not None:
+        # Red X over each keypoint flagged as an outlier (temporal detections +
+        # the single-frame solver's guess), on its measured pixel. This is the
+        # Computed result; the results view always shows Computed, so no gate here.
+        for el in self._detected_outlier_els():
             q = self.point2d(el, src)
             if q is None:
                 q = self.point2d(el, "GT")
@@ -3688,6 +3700,9 @@ class AircraftViewer:
         docs = (self._scenario or {}).get("docs")
         if not docs:
             return []
+        # Detections: the causal temporal detector when it ran (reliable, per
+        # keypoint), else the single-frame solver's best guess (Rejection.outlier_idx).
+        temporal = any("Temporal_outliers_2D" in d for d in docs)
         inj_kpts = inj_frames = 0
         detected = correct = false_pos = 0
         have_verdict = False
@@ -3695,27 +3710,32 @@ class AircraftViewer:
             injected = set(d.get("Outlier_2D") or [])
             inj_kpts += len(injected)
             inj_frames += 1 if injected else 0
-            rej = d.get("Rejection")
-            if rej is None:
-                continue
-            have_verdict = True
-            oi = rej.get("outlier_idx")
-            if oi is not None and 0 <= oi < len(KEYPOINTS):
-                detected += 1
-                if ELEMENT_2D[KEYPOINTS[oi]] in injected:
-                    correct += 1
-                else:
-                    false_pos += 1
+            if temporal:
+                have_verdict = True
+                det = set(d.get("Temporal_outliers_2D") or [])
+            else:
+                rej = d.get("Rejection")
+                if rej is None:
+                    continue
+                have_verdict = True
+                oi = rej.get("outlier_idx")
+                det = ({ELEMENT_2D[KEYPOINTS[oi]]} if oi is not None
+                       and 0 <= oi < len(KEYPOINTS) else set())
+            detected += len(det)
+            correct += len(det & injected)
+            false_pos += len(det - injected)
         if inj_kpts == 0 and not have_verdict:
             return []
-        lines = ["", "OUTLIERS  (injected vs detected)",
+        how = "temporal" if temporal else "single-frame"
+        lines = ["", f"OUTLIERS  (injected vs detected, {how})",
                  f"  injected      : {inj_kpts} kpts in {inj_frames} frames"]
         if have_verdict:
+            rec = 100.0 * correct / inj_kpts if inj_kpts else 0.0
             lines += [
-                f"  detected      : {detected} frames flagged",
-                f"  correct       : {correct}  (flagged a true outlier)",
+                f"  detected      : {detected} kpts flagged",
+                f"  correct       : {correct}  (recall {rec:.0f}%)",
                 f"  false detect  : {false_pos}  (flagged a good keypoint)",
-                f"  missed        : {inj_frames - correct}  (injected, not caught)",
+                f"  missed        : {inj_kpts - correct}  (injected, not caught)",
             ]
         else:
             lines.append("  (solve the scenario for detection stats)")

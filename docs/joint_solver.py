@@ -523,7 +523,11 @@ def solve_joint(kp_px, V, D, f, cx, cy,
     # happens next is set by `outlier_mode`. Note: on a degenerate view an outlier
     # along an unobservable direction (short body -> L1, broadside -> L2/roll) is
     # absorbed with a small residual and cannot be seen from one frame.
-    res = _fit_and_verdict(w)
+    # A weight of exactly 0 is a deliberate drop (an external temporal-outlier drop,
+    # or the 'drop' branch below): the 3-point fit is rank-reduced, so relax the hard
+    # conditioning net for it -- its weak directions are already reported by dof /
+    # NO_REDUNDANCY and the soft observability gates, as in the internal drop.
+    res = _fit_and_verdict(w, cond_max=(np.inf if np.any(w <= 0.0) else cond_max))
     k = int(np.argmax(res['reproj_resid']))     # best-guess culprit (see OUTLIER_MODES)
     triggered = (res['reproj_resid'][k] > outlier_sigma
                  or 'FIT_INCONSISTENT' in res['hard_reasons'])

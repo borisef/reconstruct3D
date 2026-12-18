@@ -194,6 +194,7 @@ def _scn_with(viewer, docs):
 
 
 def test_outlier_report_counts_injected_detected_false_missed(viewer):
+    # single-frame path (no Temporal_outliers_2D field on the docs)
     _scn_with(viewer, [
         {"Outlier_2D": ["p2_nose"], "Rejection": {"outlier_idx": 1}},      # correct
         {"Outlier_2D": ["p3_left_wing"], "Rejection": {"outlier_idx": None}},  # missed
@@ -202,12 +203,29 @@ def test_outlier_report_counts_injected_detected_false_missed(viewer):
         {"Outlier_2D": [], "Rejection": {"outlier_idx": None}},
     ])
     txt = "\n".join(viewer._outlier_report_lines())
-    assert "OUTLIERS" in txt
+    assert "OUTLIERS  (injected vs detected, single-frame)" in txt
     assert "injected      : 3 kpts in 3 frames" in txt
-    assert "detected      : 3 frames flagged" in txt
+    assert "detected      : 3 kpts flagged" in txt
     assert "correct       : 1" in txt
     assert "false detect  : 2" in txt
     assert "missed        : 2" in txt
+
+
+def test_outlier_report_uses_temporal_when_present(viewer):
+    # When the pipeline ran temporal detection, the report tallies it per keypoint.
+    _scn_with(viewer, [
+        {"Outlier_2D": ["p2_nose"], "Temporal_outliers_2D": ["p2_nose"]},     # correct
+        {"Outlier_2D": ["p3_left_wing"], "Temporal_outliers_2D": []},         # missed
+        {"Outlier_2D": [], "Temporal_outliers_2D": ["p1_tail"]},              # false pos
+        {"Outlier_2D": [], "Temporal_outliers_2D": []},
+    ])
+    txt = "\n".join(viewer._outlier_report_lines())
+    assert "OUTLIERS  (injected vs detected, temporal)" in txt
+    assert "injected      : 2 kpts in 2 frames" in txt
+    assert "detected      : 2 kpts flagged" in txt
+    assert "correct       : 1  (recall 50%)" in txt
+    assert "false detect  : 1" in txt
+    assert "missed        : 1" in txt
 
 
 def test_outlier_report_empty_without_scenario(viewer):
