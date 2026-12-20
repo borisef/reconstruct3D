@@ -228,6 +228,22 @@ def test_outlier_report_uses_temporal_when_present(viewer):
     assert "missed        : 1" in txt
 
 
+def test_outlier_report_falls_back_to_single_frame_when_temporal_empty(viewer):
+    # Multi-frame detection off: the pipeline writes Temporal_outliers_2D = []
+    # on every doc. The report must still surface the single-frame outlier_mode
+    # verdict (Rejection.outlier_idx), not pick the temporal branch and show 0.
+    _scn_with(viewer, [
+        {"Outlier_2D": ["p2_nose"], "Temporal_outliers_2D": [],
+         "Rejection": {"outlier_idx": 1}},                       # correct
+        {"Outlier_2D": [], "Temporal_outliers_2D": [],
+         "Rejection": {"outlier_idx": 0}},                       # false pos
+    ])
+    txt = "\n".join(viewer._outlier_report_lines())
+    assert "OUTLIERS  (injected vs detected, single-frame)" in txt
+    assert "detected      : 2 kpts flagged" in txt
+    assert "correct       : 1" in txt
+
+
 def test_outlier_report_empty_without_scenario(viewer):
     assert viewer._outlier_report_lines() == []
 

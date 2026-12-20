@@ -657,12 +657,18 @@ class OnlineTracker:
             self.filt = OnlineFilter(self.fp, self.track_wing)
 
         # 0. temporal outlier detection (causal): flag gross 2D keypoint jumps so
-        # the solve drops them (see solve_document / temporal_outliers).
+        # the solve drops them (see solve_document / temporal_outliers). Always
+        # write the field so this run is authoritative: when detection is off we
+        # clear it to [], otherwise a stale flag from an earlier run on the same
+        # in-memory docs would keep dropping keypoints and make the two runs
+        # (detection on vs off) identical.
         if self.outlier_detector is not None:
             source = "Noisy_GT" if (self.ap or {}).get("input_noisy", True) else "GT"
             mask = self.outlier_detector.update(self.i, to._kp_px(doc, source))
             doc["Temporal_outliers_2D"] = [aio.KEYPOINTS_2D[j]
                                            for j in range(len(mask)) if mask[j]]
+        else:
+            doc["Temporal_outliers_2D"] = []
 
         # 1. solve this frame
         try:

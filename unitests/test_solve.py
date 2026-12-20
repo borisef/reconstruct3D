@@ -248,9 +248,15 @@ def test_results_errors_2d_structure():
     doc = _doc()
     solve_document(doc, params=GT_PARAMS)
     errs = doc["Results"]["errors_2D_px"]
-    assert set(errs) == set(aio.KEYPOINTS_2D) | {"mean"}
+    # Variant-keyed structure (main.results_block): reference label, the
+    # Computed-vs-GT reprojection errors, and the Noisy-vs-GT baseline (None
+    # for a GT solve). The per-keypoint + mean breakdown lives under "computed".
+    assert set(errs) == {"reference", "computed", "noisy"}
+    assert errs["reference"] == "GT"
+    assert set(errs["computed"]) == set(aio.KEYPOINTS_2D) | {"mean"}
+    assert errs["noisy"] is None            # GT solve has no noisy baseline
     # Solutions lie on the source rays: reprojection error vs GT is tiny.
-    assert errs["mean"] < 0.1
+    assert errs["computed"]["mean"] < 0.1
 
 def test_results_table_3d_structure():
     doc = _doc()

@@ -10,27 +10,22 @@ test/plot dependencies; `/usr/bin/pytest` is Python 2 and will not run).
 
 ## 1. Stale test: `test_results_errors_2d_structure`
 
-**Status:** open — pre-existing, unrelated to the stabilizer work.
+**Status:** FIXED.
 
-The test expects a keypoint-keyed `errors_2D_px`
-(`set(aio.KEYPOINTS_2D) | {"mean"}`), but `main.results_block` has since been
+The test expected a keypoint-keyed `errors_2D_px`
+(`set(aio.KEYPOINTS_2D) | {"mean"}`), but `main.results_block` had been
 refactored to a variant-keyed structure
-(`{"reference", "computed", "noisy"}`, see `main.py:665`). The test was never
+(`{"reference", "computed", "noisy"}`, see `main.py:700`) and the test was never
 updated.
 
-**Impact:** the full unit suite reports `1 failed, 610 passed`, so CI is red and
-the real signal (everything else green) is easy to miss. No runtime effect.
+**Fix:** the assertion now checks the variant-keyed structure — `reference ==
+"GT"`, the per-keypoint + `mean` breakdown under `computed`, and `noisy is None`
+for a GT solve.
 
-**How to reproduce:**
+**How to reproduce (now passes):**
 ```bash
 .venv/bin/python -m pytest unitests/test_solve.py::test_results_errors_2d_structure -q
 ```
-Fails with `assert {'computed','noisy','reference'} == {'mean','p1_tail',...}`.
-Confirmed to fail on a clean `HEAD` as well (`git stash` or inspect
-`git show HEAD:main.py` around `results_block` — identical structure).
-
-**Fix options:** update the assertion to the current variant-keyed structure, or
-assert on `reprojection_errors_px(doc, "GT")`'s keys instead.
 
 ---
 
@@ -112,22 +107,25 @@ to/from the stabilized frame.
 
 ## 5. Enabling the stabilizer silently no-ops without a gimbal pose
 
-**Status:** open — minor UX.
+**Status:** FIXED.
 
 `trajectory_filter.stabilize_rotations_from_docs` returns `None` when no frame
 carries a `Gimbal_pose`, so `filter_scenario` falls back to camera-frame
-filtering. `use_stabilizer_filter` can be on with no effect and no warning.
+filtering. `use_stabilizer_filter` could be on with no effect and no warning.
 
-**Impact:** a user ticks "Use Stabilizer Filter" on a scenario that has no
-`*_gimbal_pose.json` and sees unchanged (unstabilized) results with no
-indication why.
+**Fix:** `Filter All` and `Solve Full` now detect "toggle on but no
+`Gimbal_pose` in the scenario" and append a status note —
+`stabilizer ON but no Gimbal_pose in scenario — filtered in camera frame` —
+to the result summary and the status line.
 
-**How to reproduce:** load a scenario folder without a `*_gimbal_pose.json`,
-enable the toggle in Set Algo Params, run Filter All — output is identical to
-the toggle off, with no message.
-
-**Fix:** surface a status/log note when the toggle is on but no gimbal pose is
-available.
+**How to reproduce (now warns):** load a scenario folder without a
+`*_gimbal_pose.json`, enable the toggle in Set Algo Params, run Filter All; the
+status line shows the note. Regression tests:
+```bash
+.venv/bin/python -m pytest \
+  unitests/test_trajectory_filter.py::test_filter_all_warns_when_stabilizer_on_without_gimbal_pose \
+  unitests/test_trajectory_filter.py::test_filter_all_no_stabilizer_warning_without_toggle -q
+```
 
 ---
 
@@ -173,3 +171,65 @@ documented ENU convention instead.
 `inputs/TEST4_with_delta` (`coords_wrt_camera` → `coords_wrt_world`): the
 residual is ~0 but the smallest singular value is 0 and the recovered camera
 position is non-constant.
+
+---
+
+## 8. Temporal outlier detection broke `Solve Full == Solve by Frame + …`
+
+**Status:** FIXED.
+
+The real-time `Solve Full` (`online_pipeline.OnlineTracker`) ran causal temporal
+outlier detection and dropped the flagged keypoints, but the batch `Solve by
+Frame` cleared `Temporal_outliers_2D` and never ran the detector. So with
+`temporal_outliers` on, the two paths solved the outlier frames differently,
+violating the pipeline identity `Solve Full == Solve by Frame + Fix Flip + Rigid
+Refit + Filter All`. A parameter sweep measured up to ~0.21 m (Computed) /
+~0.91 m (Filtered) divergence on the outlier frames; every other parameter axis
+already matched to 0.
+
+Two related detection bugs shared the same root (stale per-doc flags on reused
+in-memory docs): a `Solve Full` with detection **off** did not clear flags left
+by a prior **on** run (so it kept dropping), and the report's temporal-vs-single
+branch keyed on the field's *presence* rather than a non-empty value.
+
+**Fix:**
+- `GUI.viewer._on_solve_by_frame` now runs `temporal_outliers.detect_in_docs`
+  (causal over the ordered docs — equivalent to the tracker's inline per-frame
+  detection) when `temporal_outliers` is on, else clears the field.
+- `online_pipeline.OnlineTracker.push` always writes `Temporal_outliers_2D`
+  (empty when off), so a detection-off run is authoritative.
+- `GUI.viewer._outlier_report_lines` selects the temporal report branch on a
+  *non-empty* flag, so the single-frame `outlier_mode` results show when
+  multi-frame detection is off.
+
+**How to reproduce (now 0.0):**
+```bash
+.venv/bin/python -m pytest unitests/test_online_pipeline.py::test_online_matches_batch_algo_params -q
+```
+Covers base / temporal / outlier_robust / outlier_drop / stabilizer /
+temporal+stab / clean_input — all match frame-for-frame.
+
+---
+
+## 9. Stale tests: scenario-results baseline curve "always drawn"
+
+**Status:** FIXED.
+
+`test_trajectory_filter.test_scenario_results_curves_follow_grid` and
+`test_scenario_plots_share_the_variant_colours` asserted the
+`Noisy_GT → GT (baseline)` curve is always present. The product was changed so
+the baseline follows its own Noisy_GT grid row (gated by
+`AircraftViewer._variant_curve_visible("Noisy_GT")`, as
+`test_viewer_scenario_results.test_noisy_baseline_curve_toggles_with_grid_row`
+already asserts). The two tests encoded the old contract and failed standalone.
+
+**Fix:** both tests now show the Noisy_GT grid row before asserting the baseline
+(and keep it on while toggling the Computed/Filt rows, verifying the baseline is
+independent of those rows).
+
+**How to reproduce (now passes):**
+```bash
+.venv/bin/python -m pytest \
+  unitests/test_trajectory_filter.py::test_scenario_results_curves_follow_grid \
+  unitests/test_trajectory_filter.py::test_scenario_plots_share_the_variant_colours -q
+```

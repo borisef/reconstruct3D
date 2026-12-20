@@ -91,6 +91,7 @@ import trajectory_filter as tf  # noqa: E402  (temporal trajectory filtering)
 import flip_fix as ff  # noqa: E402  (per-frame up/down flip fix)
 import rigid_refit as rr  # noqa: E402  (multi-frame fixed-size pose refit)
 import online_pipeline as op  # noqa: E402  (single-pass real-time pipeline)
+import temporal_outliers as to  # noqa: E402  (causal multi-frame 2D outlier detector)
 from aircraft_frame import AircraftFrame  # noqa: E402
 
 
@@ -1406,6 +1407,11 @@ class AircraftViewer:
                    + (f", {c['failed']} failed" if c["failed"] else "")
                    + f"; flip {c['switched']} switched; refit {c['refit']}"
                    + f"; filtered {c['filtered']}/{n}, {c['predicted']} predicted")
+        # The stabilizer silently no-ops without a gimbal pose; warn (issue #5).
+        if (self.algo_params.get("use_stabilizer_filter")
+                and not any(d.get("Gimbal_pose") for d in docs)):
+            summary += ("  [stabilizer ON but no Gimbal_pose in scenario — "
+                        "filtered in camera frame]")
         self._status.set_text(self._status_text()
                               + f"  [solve full (real-time): {summary}]")
         self._grid.draw()
@@ -1432,6 +1438,21 @@ class AircraftViewer:
         n = len(docs)
         step = max(1, n // 40)          # repaint ~40 times (redraw cost adds up)
         self._scenario["filtered"] = False   # re-solve invalidates old filtering
+        # Causal multi-frame outlier detection up front (it is causal over the
+        # ordered docs, so this matches the online tracker's inline per-frame
+        # detection), so Solve Full == Solve by Frame + Fix Flip + Rigid Refit +
+        # Filter All for every parameter combination. When off, clear any stale
+        # flags from an earlier Solve Full so they are not dropped again.
+        if self.algo_params.get("temporal_outliers"):
+            src = "Noisy_GT" if self.algo_params.get("input_noisy", True) else "GT"
+            to.detect_in_docs(
+                docs, sigma_px=float(self.algo_params.get("sigma_px", 1.0)),
+                threshold_sigma=float(
+                    self.algo_params.get("temporal_outlier_sigma", 6.0)),
+                source=src)
+        else:
+            for d in docs:
+                d["Temporal_outliers_2D"] = []
         ok = fail = 0
         for i, d in enumerate(docs):
             d["Filtered"] = None
@@ -2072,8 +2093,13 @@ class AircraftViewer:
         # Stabilizer filter: when enabled, filter in a gimbal-stabilized world
         # frame (needs per-frame Gimbal_pose); otherwise filter in the camera
         # frame exactly as before.
-        stab = (tf.stabilize_rotations_from_docs(docs)
-                if self.algo_params.get("use_stabilizer_filter") else None)
+        want_stab = bool(self.algo_params.get("use_stabilizer_filter"))
+        stab = tf.stabilize_rotations_from_docs(docs) if want_stab else None
+        # The toggle silently no-ops without a gimbal pose; warn instead of
+        # leaving the user to wonder why stabilization had no effect.
+        stab_warn = ""
+        if want_stab and stab is None:
+            stab_warn = "  [stabilizer ON but no Gimbal_pose in scenario — filtered in camera frame]"
         try:
             res = tf.filter_scenario(docs, self.filter_params,
                                      stabilize_rotations=stab)
@@ -2090,11 +2116,11 @@ class AircraftViewer:
         self._status.set_text(
             self._status_text()
             + f"  [filtered: {got}/{n}, {filled} predicted; "
-            + f"{self._filter_params_text()}]")
+            + f"{self._filter_params_text()}]" + stab_warn)
         self._grid.draw()
         self.render()
         self.fig.canvas.draw_idle()
-        return f"filtered {got}/{n}, {filled} predicted"
+        return f"filtered {got}/{n}, {filled} predicted" + stab_warn
 
     def _weight_source(self):
         """Variant the weights derive from (matches the solve input)."""
@@ -3686,9 +3712,13 @@ class AircraftViewer:
         docs = (self._scenario or {}).get("docs")
         if not docs:
             return []
-        # Detections: the causal temporal detector when it ran (reliable, per
-        # keypoint), else the single-frame solver's best guess (Rejection.outlier_idx).
-        temporal = any("Temporal_outliers_2D" in d for d in docs)
+        # Detections: the causal temporal detector when it flagged anything
+        # (reliable, per keypoint), else the single-frame solver's best guess
+        # (Rejection.outlier_idx). Test for a NON-EMPTY flag, not just the key's
+        # presence: the pipeline now always writes Temporal_outliers_2D (as [] when
+        # multi-frame detection is off), so keying on presence would always pick the
+        # temporal branch and hide the single-frame outlier_mode results.
+        temporal = any(d.get("Temporal_outliers_2D") for d in docs)
         inj_kpts = inj_frames = 0
         detected = correct = false_pos = 0
         have_verdict = False

@@ -277,6 +277,22 @@ def test_filter_all_populates_filtered_blocks(viewer):
     assert docs[5]["Filtered"]["source"] == "predicted"
 
 
+def test_filter_all_warns_when_stabilizer_on_without_gimbal_pose(viewer):
+    # Issue #5: the mini scenario has no Gimbal_pose, so the stabilizer no-ops.
+    # Filter All must say so instead of silently ignoring the toggle.
+    _load_mini_scenario(viewer)
+    viewer.algo_params = dict(viewer.algo_params, use_stabilizer_filter=True)
+    summary = viewer._on_filter_all(None)
+    assert "stabilizer ON but no Gimbal_pose" in summary
+    assert "stabilizer ON but no Gimbal_pose" in viewer._status.get_text()
+
+
+def test_filter_all_no_stabilizer_warning_without_toggle(viewer):
+    _load_mini_scenario(viewer)
+    summary = viewer._on_filter_all(None)
+    assert "stabilizer ON" not in summary
+
+
 def test_scenario_output_carries_filtered_fields(viewer):
     _load_mini_scenario(viewer)
     viewer._on_filter_all(None)
@@ -412,6 +428,12 @@ def test_scenario_results_curves_follow_grid(viewer):
     viewer._on_solve_by_frame(None)   # auto-shows Computed
     viewer._on_filter_all(None)        # auto-shows FiltCmp
     viewer._on_view("Scenario results")
+    # The baseline curve follows its own Noisy_GT grid row (see
+    # test_viewer_scenario_results.test_noisy_baseline_curve_toggles_with_grid_row);
+    # show that row so the baseline is drawn, and keep it on while toggling the
+    # Computed/Filt rows below -- the baseline must not depend on those.
+    _set_variant_cells(viewer, "Noisy_GT", True)
+    viewer.render()
 
     def labels():
         return set(viewer._ax_sc2d.get_legend_handles_labels()[1]) \
@@ -461,6 +483,7 @@ def test_scenario_plots_share_the_variant_colours(viewer):
     _load_mini_scenario(viewer)
     viewer._on_solve_by_frame(None)
     viewer._on_filter_all(None)
+    _set_variant_cells(viewer, "Noisy_GT", True)   # baseline follows the N_GT row
     want = {"Noisy_GT → GT (baseline)": {viewer_mod.SCN_NOISY},
             "Computed → GT": {viewer_mod.SCN_COMPUTED},
             "Filtered → GT": {viewer_mod.SCN_FILTERED},
