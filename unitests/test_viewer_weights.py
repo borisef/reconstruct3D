@@ -25,8 +25,8 @@ def viewer(tmp_path):
 # ── algo: weight_params ───────────────────────────────────────────────────────
 
 def test_weight_defaults():
-    assert DEFAULT_WEIGHT_PARAMS["disable_weights"] is True
-    assert DEFAULT_WEIGHT_PARAMS["min_weight"] == 0.1
+    assert DEFAULT_WEIGHT_PARAMS["disable_weights"] is False
+    assert DEFAULT_WEIGHT_PARAMS["min_weight"] == 0.5
     assert DEFAULT_WEIGHT_PARAMS["max_weight"] == 1.0
     assert DEFAULT_WEIGHT_PARAMS["error2weight_relation"] == "linear"
     assert DEFAULT_WEIGHT_PARAMS["probability_random_weight"] == 0.25
@@ -103,7 +103,8 @@ def test_solve_weights_none_when_disabled():
     doc = _doc()
     algo.solve_document(doc, params={"head_tail_solution": "joint constrained",
                                      "input_noisy": True},
-                        weights=algo.weight_params())   # default = disabled
+                        weights=algo.weight_params(
+                            override={"disable_weights": True}))
     assert doc["Weights"] is None
 
 def test_non_joint_solve_clears_weights():

@@ -153,8 +153,11 @@ def test_solve_full_matches_batch_stabilized():
     import rigid_refit as rr
     import online_pipeline as op
 
+    # temporal_outliers is an online-only step the batch path below does not
+    # mirror, so pin it off to compare the two solve paths like for like.
     ap = algo.algo_params(override={"input_noisy": False,
-                                    "use_stabilizer_filter": True})
+                                    "use_stabilizer_filter": True,
+                                    "temporal_outliers": False})
     fp = tf.filter_params()
     scn = viewer.load_scenario(DELTA_DIR)
     n = min(scn["n"], 60)

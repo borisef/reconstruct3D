@@ -122,7 +122,10 @@ F_TELE = 60000.0     # keeps body/wing above the 120 px observability gates
 def test_alpha_at_bound_is_soft(seed, alpha):
     P, uv, V, D = _scene(alpha, seed)
     kp = uv * F_TELE + np.array([CX, CY])
-    res = solve_joint(kp, V, D, F_TELE, CX, CY, range_reference="wing_center")
+    # pin alpha_range to [0, 1] so the scene's alpha (0.0 / 1.0) sits on a bound
+    # regardless of the solver default (which now widens to [-1, 1]).
+    res = solve_joint(kp, V, D, F_TELE, CX, CY, range_reference="wing_center",
+                      alpha_range=(0.0, 1.0))
     assert res["alpha_at_bound"]
     assert not res["reject"]
     assert "BOUND_ACTIVE" not in res["hard_reasons"]

@@ -2223,10 +2223,20 @@ class AircraftViewer:
             result["params"] = params
             win.destroy()
 
-        ttk.Button(frm, text="OK", command=_ok) \
-            .grid(row=rrel + 1, column=0, pady=(12, 0))
-        ttk.Button(frm, text="Cancel", command=win.destroy) \
-            .grid(row=rrel + 1, column=1, pady=(12, 0))
+        def _reset():
+            # Restore every widget to the built-in DEFAULT_WEIGHT_PARAMS.
+            d = algo.DEFAULT_WEIGHT_PARAMS
+            disable.set(bool(d["disable_weights"]))
+            rel.set(d["error2weight_relation"])
+            for key, var in entries.items():
+                var.set(f"{d[key]:g}")
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=rrel + 1, column=0, columnspan=2, sticky="we", pady=(12, 0))
+        ttk.Button(bar, text="OK", command=_ok).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=win.destroy) \
+            .pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Defaults", command=_reset).pack(side="right")
 
         try:
             if parent is not None:
@@ -2346,10 +2356,23 @@ class AircraftViewer:
             result["params"] = params
             win.destroy()
 
-        ttk.Button(frm, text="OK", command=_ok) \
-            .grid(row=row, column=0, pady=(12, 0))
-        ttk.Button(frm, text="Cancel", command=win.destroy) \
-            .grid(row=row, column=1, pady=(12, 0))
+        def _reset():
+            # Restore every widget to the built-in DEFAULT_FILTER_PARAMS.
+            d = tf.DEFAULT_FILTER_PARAMS
+            for key, box in combos.items():
+                box.set(d[key])
+            chan_var.set(d["channels"])
+            for key, var in entries.items():
+                var.set(f"{d[key]:g}")
+            for key, var in bools.items():
+                var.set(bool(d[key]))
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=row, column=0, columnspan=2, sticky="we", pady=(12, 0))
+        ttk.Button(bar, text="OK", command=_ok).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=win.destroy) \
+            .pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Defaults", command=_reset).pack(side="right")
 
         try:
             if parent is not None:
@@ -2593,10 +2616,27 @@ class AircraftViewer:
             result["params"] = params
             win.destroy()
 
-        ttk.Button(frm, text="OK", command=_ok) \
-            .grid(row=5, column=0, pady=(12, 0))
-        ttk.Button(frm, text="Cancel", command=win.destroy) \
-            .grid(row=5, column=1, pady=(12, 0))
+        def _reset():
+            # Restore every widget to the built-in DEFAULT_ALGO_PARAMS (does not
+            # close the form or persist -- the user still confirms with OK).
+            d = algo.DEFAULT_ALGO_PARAMS
+            noisy.set(bool(d["input_noisy"]))
+            stabilize.set(bool(d["use_stabilizer_filter"]))
+            temporal.set(bool(d["temporal_outliers"]))
+            combo.set(d["head_tail_solution"])
+            vel.set(d["velocity_source"])
+            rref.set(d["range_reference"])
+            loss.set(d["loss"])
+            omode.set(d["outlier_mode"])
+            for key, var in entries.items():
+                var.set(_fmt(d[key]))
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=5, column=0, columnspan=2, sticky="we", pady=(12, 0))
+        ttk.Button(bar, text="OK", command=_ok).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=win.destroy) \
+            .pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Defaults", command=_reset).pack(side="right")
 
         try:
             if parent is not None:

@@ -22,10 +22,16 @@ def viewer():
 
 
 def _mini_scenario(v, n=3, noisy=True):
-    """Wrap n solved copies of the input doc as a minimal loaded scenario."""
+    """Wrap n solved copies of the input doc as a minimal loaded scenario.
+
+    Uses the per-ray "#1" head/tail solution (no reject verdict, no weights),
+    which is what the no-verdict / baseline-series tests here expect; the
+    joint-constrained scenarios use _joint_scenario instead.
+    """
     import copy
     docs = []
-    v.algo_params = dict(v.algo_params, input_noisy=noisy)
+    v.algo_params = dict(v.algo_params, input_noisy=noisy,
+                         head_tail_solution="#1")
     for _ in range(n):
         d = copy.deepcopy(v.doc)
         algo.solve_document(d, params=v.algo_params)

@@ -242,8 +242,13 @@ def viewer():
 
 def _load_mini_scenario(v, n=12, gap=(5, 6)):
     """n solved copies of the viewer's real input doc (so GT/velocity/range are
-    present), with ``gap`` frames marked rejected to exercise gap-filling."""
-    v.algo_params = dict(v.algo_params, input_noisy=True)
+    present), with ``gap`` frames marked rejected to exercise gap-filling.
+
+    Pins the per-ray "#1" solution with the stabilizer off -- the neutral
+    baseline these filter tests were written against (no verdict, no weights,
+    no gimbal de-rotation); tests that need those turn them on explicitly."""
+    v.algo_params = dict(v.algo_params, input_noisy=True,
+                         head_tail_solution="#1", use_stabilizer_filter=False)
     docs = []
     for i in range(n):
         d = copy.deepcopy(v.doc)

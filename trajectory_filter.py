@@ -98,8 +98,8 @@ DEFAULT_FILTER_PARAMS = {
     "orientation_model": "so3",     # see ORIENTATION_MODELS
     "position_noise_model": "isotropic",  # see POSITION_NOISE_MODELS
     # Kalman (constant-acceleration / white-noise-jerk model):
-    "process_noise_pos": 1.0,       # jerk PSD for x/y/z  (m^2/s^5 scale)
-    "process_noise_ang": 1.0,       # jerk PSD for angles (rad^2/s^5 scale)
+    "process_noise_pos": 4.0,       # jerk PSD for x/y/z  (m^2/s^5 scale)
+    "process_noise_ang": 4.0,       # jerk PSD for angles (rad^2/s^5 scale)
     "meas_noise_pos_m": 2.0,        # per-frame position std (m); along LOS for "los"
     "meas_noise_lateral_px": 2.0,   # per-frame cross-LOS position std (px), "los"
     "meas_noise_ang_deg": 5.0,      # per-frame angle std (deg)
@@ -108,7 +108,7 @@ DEFAULT_FILTER_PARAMS = {
     "unusable_policy": "downweight",  # see UNUSABLE_POLICIES
     "unusable_noise_scale": 3.0,    # std multiplier for "downweight" (>= 1)
     # Polynomial sliding window:
-    "window_size": 5,               # N frames in the sliding window
+    "window_size": 25,              # N frames in the sliding window
     "poly_degree": 2,               # polynomial degree (2 = const acceleration)
     # Geometry (BodyLength/WingsSpan/Alpha): rigid aircraft -> constant by default.
     "geometry_mode": "constant",    # see GEOMETRY_MODES

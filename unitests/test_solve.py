@@ -38,8 +38,8 @@ def test_default_params():
     # Core defaults (the joint-constrained knobs are added on top; see
     # test_viewer_algo_params.test_new_algo_params_in_defaults).
     assert DEFAULT_ALGO_PARAMS["input_noisy"] is True
-    assert DEFAULT_ALGO_PARAMS["head_tail_solution"] == "#1"
-    assert DEFAULT_ALGO_PARAMS["velocity_source"] == "vel_vec"
+    assert DEFAULT_ALGO_PARAMS["head_tail_solution"] == "joint constrained"
+    assert DEFAULT_ALGO_PARAMS["velocity_source"] == "corrected_by_2D_vel_vec"
     assert HEAD_TAIL_OPTIONS == ["#1", "#2", "Average", "Joint with wings",
                                  "joint constrained"]
     assert VELOCITY_OPTIONS == ["vel_vec", "corrected_by_2D_vel_vec"]
@@ -231,7 +231,8 @@ def test_output_algorithm_parameters_block():
     block = doc["Algorithm_parameters"]
     assert block["input_noisy"] is False
     assert block["head_tail_solution"] == "Average"
-    assert block["velocity_source"] == "vel_vec"
+    # velocity_source was not overridden -> records the product default
+    assert block["velocity_source"] == DEFAULT_ALGO_PARAMS["velocity_source"]
 
 def test_doc_params_reused_on_next_solve():
     # A saved document carries its parameters; re-solving honours them.
@@ -285,7 +286,7 @@ def test_computed_velocity_always_filled_and_vel_vec_default_untouched():
     # The corrected velocity is stored in the Computed slot regardless, while
     # the default (vel_vec) still solves from the raw velocity.
     doc = _doc()
-    solve_document(doc)   # default velocity_source == "vel_vec"
+    solve_document(doc, params={"velocity_source": "vel_vec"})
     assert doc["Algorithm_parameters"]["velocity_source"] == "vel_vec"
     assert _vel(doc, "Computed") is not None
     # same magnitude as the noisy velocity it was derived from

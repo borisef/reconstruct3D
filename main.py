@@ -92,8 +92,15 @@ OUTLIER_MODE_OPTIONS = list(OUTLIER_MODES)
 # Joint-solution measurement weights. Only the ratio sigma_px/sigma_V_deg
 # matters for the estimate; both joint solvers ("Joint with wings" and "joint
 # constrained") read them from the parameters below.
-JOINT_SIGMA_PX = 1.0       # assumed keypoint noise, pixels
-JOINT_SIGMA_V_DEG = 1.0    # assumed velocity-direction noise, degrees
+JOINT_SIGMA_PX = 5.0       # assumed keypoint noise, pixels
+JOINT_SIGMA_V_DEG = 4.0    # assumed velocity-direction noise, degrees
+
+# NOTE: DEFAULT_ALGO_PARAMS below is the PRODUCT / GUI default -- what the app
+# runs and what the parameter dialogs (and their "Defaults" button) restore. It
+# is deliberately distinct from joint_solver.DEFAULT_SOLVER_PARAMS, the solver's
+# conservative library fallback used only when solve_joint is called WITHOUT
+# explicit args (e.g. unit tests). The app always passes these explicit values,
+# so the solver fallback never drives app behavior; the two may differ on purpose.
 
 DEFAULT_ALGO_PARAMS = {
     # --- shared across all solutions -------------------------------------
@@ -101,9 +108,9 @@ DEFAULT_ALGO_PARAMS = {
     # Filter the trajectory in a gimbal-stabilized world frame (undoes a
     # re-pointing / lock-delta camera). Off -> filter in the camera frame as
     # before; needs a per-frame gimbal pose (see trajectory_filter).
-    "use_stabilizer_filter": False,
-    "head_tail_solution": "#1",       # see HEAD_TAIL_OPTIONS
-    "velocity_source": "vel_vec",     # see VELOCITY_OPTIONS
+    "use_stabilizer_filter": True,
+    "head_tail_solution": "joint constrained",   # see HEAD_TAIL_OPTIONS
+    "velocity_source": "corrected_by_2D_vel_vec",  # see VELOCITY_OPTIONS
     "range_reference": "auto",        # see RANGE_REFERENCE_OPTIONS
     # (the up/down flip fix is a separate multi-frame step: flip_fix.py)
     # --- measurement noise model: joint solvers, the 2D velocity ---------
@@ -111,21 +118,21 @@ DEFAULT_ALGO_PARAMS = {
     "sigma_px": JOINT_SIGMA_PX,       # keypoint noise [px]
     "sigma_V_deg": JOINT_SIGMA_V_DEG, # velocity-direction noise [deg]
     # --- "joint constrained" only: bounds (physical limits) --------------
-    # ratio_max is a PHYSICAL sanity bound, not a likely value: k=6 spans wide
-    # deltas (L1/L2 ~ 1/6) to long bodies (~6), so it only fires on genuinely
+    # ratio_max is a PHYSICAL sanity bound, not a likely value: k=5 spans wide
+    # deltas (L1/L2 ~ 1/5) to long bodies (~5), so it only fires on genuinely
     # impossible shapes. k=3 was too tight -- it clamped real wide-wing targets
     # (e.g. TEST4, L1/L2 = 10/20 = 0.5) and rejected good frames. See the paper's
     # "set every bound at the physical limit, never at the expected value".
-    "ratio_max": 6.0,                 # k in (1/k)L2 <= L1 <= k L2; blank=off
-    "alpha_min": 0.0,                 # wing attachment point box [0, 1]
+    "ratio_max": 5.0,                 # k in (1/k)L2 <= L1 <= k L2; blank=off
+    "alpha_min": -1.0,                # wing attachment point box [-1, 1]
     "alpha_max": 1.0,
-    "L1_min": None,                   # absolute body-length box [m]; blank=off
-    "L1_max": None,
-    "L2_min": None,                   # absolute wingspan box [m]; blank=off
-    "L2_max": None,
+    "L1_min": 0.5,                    # absolute body-length box [m]; blank=off
+    "L1_max": 100.0,
+    "L2_min": 0.5,                    # absolute wingspan box [m]; blank=off
+    "L2_max": 100.0,
     # --- "joint constrained" only: robustness ----------------------------
-    "loss": "linear",                 # see LOSS_OPTIONS
-    "f_scale": 3.0,                   # soft threshold of the robust loss [sigma]
+    "loss": "huber",                  # see LOSS_OPTIONS
+    "f_scale": 5.0,                   # soft threshold of the robust loss [sigma]
     # How a single gross-outlier keypoint (one point off by >>noise) is handled
     # once a frame is rejected as inconsistent. A >5 sigma point can be DETECTED
     # but not reliably LOCALISED from one frame (the cross model has only 2 DOF of
@@ -133,13 +140,13 @@ DEFAULT_ALGO_PARAMS = {
     # keeps the frame rejected -- the multi-frame pipeline then fills it. See
     # joint_solver.OUTLIER_MODES: 'off' / 'flag' / 'robust' / 'drop' ('drop' is
     # the experimental single-frame salvage, weight-to-0 + refit).
-    "outlier_mode": "flag",           # see OUTLIER_MODES
+    "outlier_mode": "robust",         # see OUTLIER_MODES
     "outlier_sigma": 5.0,             # ('drop') drop a keypoint past this many sigma
     # Causal MULTI-FRAME 2D outlier detection (the reliable one): a keypoint that
     # jumps many sigma for one frame in an otherwise-smooth track is dropped from
     # that frame's solve. Runs in the scenario pipeline (Solve Full); see
     # temporal_outliers. ~99% recall at <1% false positives on TEST4.
-    "temporal_outliers": False,       # enable causal multi-frame outlier dropping
+    "temporal_outliers": True,        # enable causal multi-frame outlier dropping
     "temporal_outlier_sigma": 6.0,    # flag a keypoint past this many sigma from its track
     # --- "joint constrained" only: rejection thresholds / gates ----------
     # p_value=1e-5 makes the chi-square fit test reject only GROSS
@@ -148,21 +155,21 @@ DEFAULT_ALGO_PARAMS = {
     # tighter than the data (set sigma_px / sigma_V_deg to the real noise to
     # tighten it back up).
     "p_value": 1e-5,                  # chi-square consistency test
-    "cond_max": 1e7,                  # ill-conditioning safety net
+    "cond_max": 1e30,                 # ill-conditioning safety net (1e30 = effectively off)
     "gate_px": 120.0,                 # min projected body/wing length [px]
-    "gate_angle_min_deg": 8.0,        # nose-on gate (L1 unobservable below)
+    "gate_angle_min_deg": 45.0,       # nose-on gate (L1 unreliable below); view is in [0,90]
     "gate_angle_max_deg": 80.0,       # broadside gate (L2/roll above)
-    "gate_sigma_alpha": 0.05,         # alpha observability gate
+    "gate_sigma_alpha": 0.9,          # alpha observability gate (0.9 = effectively off)
     "plausible_L_min": 0.5,           # NONPHYSICAL sanity range for L1, L2 [m]
-    "plausible_L_max": 200.0,
+    "plausible_L_max": 100.0,
 }
 
 # Per-keypoint confidence weights for "joint constrained" (the Set Weights form).
 # Weights derive from the random keypoint offset; see compute_weights().
 WEIGHT_RELATION_OPTIONS = ["linear", "pow2", "sqrt"]
 DEFAULT_WEIGHT_PARAMS = {
-    "disable_weights": True,              # True -> all weights 1 (scores=None)
-    "min_weight": 0.1,
+    "disable_weights": False,             # True -> all weights 1 (scores=None)
+    "min_weight": 0.5,
     "max_weight": 1.0,
     "error2weight_relation": "linear",    # see WEIGHT_RELATION_OPTIONS
     "probability_random_weight": 0.25,    # per-keypoint chance of a random weight

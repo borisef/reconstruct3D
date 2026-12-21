@@ -20,7 +20,8 @@ Parametrisation -- this is what makes every constraint a plain box bound:
     rho = log(L1 / L2)       ->  L2 = D*exp(g - rho)
     (1/k)*L2 <= L1 <= k*L2   <=> |rho| <= log k
     L1min <= L1 <= L1max     <=> log(L1min/D) <= g <= log(L1max/D)
-    wings meet the body SEGMENT, not its infinite extension   <=>  0 <= alpha <= 1
+    wings attach near the body segment (default allows a little beyond either end,
+    e.g. backward-swept wings crossing behind the tail)        <=>  alpha_min <= alpha <= alpha_max
 
 Unknowns (8):   rvec(3), um, vm, g, rho, alpha
 Residuals (10): 4 weighted reprojection errors (8) + body axis vs velocity (2 of 3)
@@ -232,14 +233,44 @@ def sequential_init(uv, Vhat, D):
     return R, float(np.linalg.norm(P2-P1)), float(np.linalg.norm(P4-P3))
 
 
+# ---- conservative library defaults for solve_joint ------------------------
+# These back the solve_joint signature below and are the fallback when a caller
+# (e.g. a unit test) omits an argument. They are deliberately conservative --
+# every safety gate on. The APP's defaults live in main.DEFAULT_ALGO_PARAMS and
+# are passed explicitly on every solve, so the two are allowed to differ (the
+# product config may loosen or disable gates). Solver-internal knobs with no GUI
+# control (scores / score_power / score_mode / min_weight / range_reference) stay
+# literal in the signature.
+DEFAULT_SOLVER_PARAMS = {
+    "sigma_px": 1.0,
+    "sigma_V_deg": 1.0,
+    "ratio_max": 6.0,
+    "alpha_range": (-1.0, 1.0),
+    "loss": "linear",
+    "f_scale": 3.0,
+    "outlier_mode": "flag",
+    "outlier_sigma": 5.0,
+    "p_value": 1e-5,
+    "cond_max": 1e7,
+    "plausible_L": (0.5, 200.0),
+    "gate_px": 120.0,
+    "gate_angle_deg": (8.0, 80.0),
+    "gate_sigma_alpha": 0.05,
+}
+_DP = DEFAULT_SOLVER_PARAMS      # short alias for the signature defaults below
+
+
 def solve_joint(kp_px, V, D, f, cx, cy,
-                sigma_px=0.5, sigma_V_deg=1.0,
+                sigma_px=_DP["sigma_px"], sigma_V_deg=_DP["sigma_V_deg"],
                 scores=None, score_power=1.0, score_mode='absolute', min_weight=1e-3,
-                ratio_max=3.0, L1_range=None, L2_range=None, alpha_range=(0.0, 1.0),
-                loss='linear', f_scale=3.0,
-                outlier_mode='flag', outlier_sigma=5.0,
-                p_value=1e-3, cond_max=1e7, plausible_L=(0.5, 200.0),
-                gate_px=120.0, gate_angle_deg=(8.0, 80.0), gate_sigma_alpha=0.05,
+                ratio_max=_DP["ratio_max"], L1_range=None, L2_range=None,
+                alpha_range=_DP["alpha_range"],
+                loss=_DP["loss"], f_scale=_DP["f_scale"],
+                outlier_mode=_DP["outlier_mode"], outlier_sigma=_DP["outlier_sigma"],
+                p_value=_DP["p_value"], cond_max=_DP["cond_max"],
+                plausible_L=_DP["plausible_L"],
+                gate_px=_DP["gate_px"], gate_angle_deg=_DP["gate_angle_deg"],
+                gate_sigma_alpha=_DP["gate_sigma_alpha"],
                 range_reference="body_center"):
     """
     Geometry
@@ -285,8 +316,9 @@ def solve_joint(kp_px, V, D, f, cx, cy,
                   bounding g - rho, a linear constraint, not a box). It is imposed as a
                   rho box evaluated at the starting g, so check `L2_in_range` in the
                   result; if it comes back False, prefer L1_range plus ratio_max.
-      alpha_range default (0,1) is the statement that the wings meet the body segment.
-                  Do NOT tighten it: an active alpha bound degraded L1 by 4x and the
+      alpha_range default (-1,1) lets the wing crossing sit on the body segment [0,1] or
+                  a little beyond either end (e.g. backward-swept wings crossing behind the
+                  tail). Do NOT tighten it: an active alpha bound degraded L1 by 4x and the
                   wingtip positions by 6x on an aircraft that violated nothing physical.
 
     Robustness
@@ -460,7 +492,7 @@ def solve_joint(kp_px, V, D, f, cx, cy,
         if not L2_in_range:
             hard.append('L2_RANGE_NOT_MET')
         if not (plausible_L[0] <= L1 <= plausible_L[1] and plausible_L[0] <= L2 <= plausible_L[1]
-                and -0.01 <= alpha <= 1.01):
+                and alpha_range[0] - 0.01 <= alpha <= alpha_range[1] + 0.01):
             hard.append('NONPHYSICAL')
         # fit consistency: cost follows chi^2(dof) when the model and the noise levels are right
         if dof > 0:

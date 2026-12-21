@@ -60,7 +60,9 @@ def test_set_params_persisted_and_restored(tmp_path):
     try:
         assert v2.algo_params["input_noisy"] is False
         assert v2.algo_params["head_tail_solution"] == "Average"
-        assert v2.algo_params["velocity_source"] == "vel_vec"
+        # a field we never set falls through to the product default
+        assert v2.algo_params["velocity_source"] == \
+            DEFAULT_ALGO_PARAMS["velocity_source"]
     finally:
         plt.close(v2.fig)
 
@@ -154,7 +156,9 @@ def test_doc_params_loaded(tmp_path, viewer):
     viewer._on_load(None)
     assert viewer.algo_params["input_noisy"] is False
     assert viewer.algo_params["head_tail_solution"] == "Average"
-    assert viewer.algo_params["velocity_source"] == "vel_vec"
+    # a field absent from the doc block falls through to the product default
+    assert viewer.algo_params["velocity_source"] == \
+        DEFAULT_ALGO_PARAMS["velocity_source"]
 
 def test_set_params_updates_state_and_doc(viewer):
     viewer._ask_algo_params = lambda: {"input_noisy": False,
@@ -212,6 +216,9 @@ def test_solve_joint_with_wings_from_viewer(viewer):
         assert np.linalg.norm(viewer.point3d(el, "Computed") - gt) < 0.01, el
 
 def test_solve_writes_params_and_results_blocks(viewer):
+    # the computed-vs-noisy coincidence below is a property of the per-ray
+    # head/tail solutions, so pin "#1" rather than rely on the default method.
+    viewer.algo_params = dict(viewer.algo_params, head_tail_solution="#1")
     viewer._solve()
     assert viewer.doc["Algorithm_parameters"] == viewer.algo_params
     res = viewer.doc["Results"]
@@ -227,6 +234,7 @@ def test_solve_writes_params_and_results_blocks(viewer):
                                                     abs=0.01)
 
 def test_solve_status_mentions_params(viewer):
+    viewer.algo_params = dict(viewer.algo_params, head_tail_solution="#1")
     viewer._solve()
     assert "head/tail #1" in viewer._status.get_text()
     assert "input Noisy" in viewer._status.get_text()

@@ -23,7 +23,8 @@ INJECTED = (7, 8, 20)
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _scenario(view_deg, roll_deg, n=30, seed=0, method="joint constrained"):
+def _scenario(view_deg, roll_deg, n=30, seed=0, method="joint constrained",
+              params=None):
     """A solved 30-frame scenario: 30 m x 40 m aircraft at ~2 km flying along
     x, its body at ``view_deg`` to the line of sight, roll ramping over
     ``roll_deg``; 0.5 px / 0.5 deg noise, 0.1 s frames.
@@ -43,8 +44,10 @@ def _scenario(view_deg, roll_deg, n=30, seed=0, method="joint constrained"):
         d = mcf.build_doc(cam, pts, vel, float(np.linalg.norm(c)),
                           0.5, 0.5, 0.0, rng)
         d["Time_stamp"] = 0.1 * i
-        algo.solve_document(d, params={"input_noisy": True,
-                                       "head_tail_solution": method})
+        p = {"input_noisy": True, "head_tail_solution": method}
+        if params:
+            p.update(params)
+        algo.solve_document(d, params=p)
         docs.append(d)
     return docs
 
@@ -535,7 +538,14 @@ def test_viewer_fix_flip_rejected_frame_banner_and_output(viewer):
 
 
 def test_viewer_fix_flip_status_and_output(viewer):
-    docs = _scenario(90, (8, 14), n=12)
+    # Relax the size sanity limits: at this broadside view (90 deg) the wingspan
+    # is poorly observable and the fit drifts, so the absolute L1/L2 bounds and a
+    # tight plausible-L max would reject a frame -- beside the point here (we are
+    # checking the flip-fix status/output, not the solve verdict).
+    docs = _scenario(90, (8, 14), n=12,
+                     params={"L1_min": None, "L1_max": None,
+                             "L2_min": None, "L2_max": None,
+                             "plausible_L_max": 200.0})
     for d in docs:
         _inject_flip(d)
     _attach_scenario(viewer, docs)
