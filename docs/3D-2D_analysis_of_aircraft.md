@@ -778,8 +778,10 @@ from the data** (the running median of the residual magnitudes). That makes the 
 track the real per-frame scatter, so it does **not** depend on `sigma_px` being set right —
 "really far" means far relative to the actual scatter. A flagged keypoint's reference is
 advanced by the common motion (not frozen), so one bad point cannot cascade into later
-false flags. It runs in the online pipeline (Solve Full), writes
-`doc["Temporal_outliers_2D"]`, and the per-frame solve **drops** those keypoints (weight 0).
+false flags. It runs in **both** pipeline routes — the single causal pass (Solve Full) and
+the batch Solve by Frame, which runs the same causal detector up front so the two routes
+agree — writing `doc["Temporal_outliers_2D"]`, and the per-frame solve **drops** those
+keypoints (weight exactly 0).
 On TEST4 (1% outlier rate, 3.4 px noise) this reaches **~99% recall at <0.1% false
 positives** per keypoint, versus ~35% for the single-frame mechanism — enable it with
 `temporal_outliers`; raise `temporal_outlier_sigma` to flag only points that are very far.
@@ -926,7 +928,7 @@ deliberately loose and only fire on genuinely impossible frames:
 | `alpha_min / max` | `0.0 / 1.0` | wing attachment point on the body segment. |
 | `L1_min/max`, `L2_min/max` | off | absolute size boxes; left open unless a size range is known. |
 | `outlier_mode` | `flag` | how a single gross-outlier keypoint is handled once a frame is inconsistent (`off` / `flag` / `robust` / `drop`); see [Outliers](#outliers-detectable-but-not-locatable-from-one-frame). `flag` reports a suspect and keeps the reject; `drop` is the experimental single-frame salvage. |
-| `outlier_sigma` | `5.0` | (`drop` only) how many sigma the suspect keypoint's reprojection residual must exceed before it is dropped and the pose refit. |
+| `outlier_sigma` | `5.0` | how many sigma the suspect keypoint's reprojection residual must exceed to trigger the chosen `outlier_mode` (`flag` / `robust` / `drop`); ignored when `outlier_mode = off`. |
 | `temporal_outliers` | `False` | enable the causal multi-frame 2D outlier detector (`temporal_outliers.py`): in the pipeline, a keypoint that jumps for one frame is flagged and dropped from that frame's solve. The reliable detector (~99% recall on TEST4). |
 | `temporal_outlier_sigma` | `6.0` | a keypoint is a temporal outlier when its deviation from the median keypoint motion exceeds this many sigma of the adaptively-estimated scatter (not `sigma_px`). Raise it to flag only points that are very far. |
 | `p_value` | `1e-5` | chi-square fit test; loosened from `1e-3`, which flagged frames whose only fault was a noise model slightly tighter than the data. Set `sigma_px` / `sigma_V_deg` to the real noise to tighten it back. |
@@ -1137,7 +1139,12 @@ code:
   fact run that way by the GUI's **Solve Full**, a single causal forward pass
   that solves, flip-fixes, rigid-refits and filters each frame as it arrives
   (`online_pipeline.py`), carrying the rigid-size window and the filter state
-  forward instead of sweeping the scenario four times.
+  forward instead of sweeping the scenario four times. The two routes are
+  equivalent by construction: **Solve Full == Solve by Frame → Fix Flip → Rigid
+  Refit → Filter All**, frame-for-frame, for every parameter combination —
+  including temporal-outlier detection, which the batch Solve by Frame runs up
+  front to preserve the identity (checked by
+  `unitests/test_online_pipeline.py::test_online_matches_batch_algo_params`).
 - **No ground truth at inference.** The solve, Fix Flip, Rigid Refit and Filter
   stages read only measured quantities (the noisy 2D keypoints, velocity, range
   and the observed fin). The one place ground truth enters — the per-keypoint

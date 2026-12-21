@@ -3,6 +3,54 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-21 — Temporal-outlier correctness, pipeline identity, known-issue cleanup
+
+### Cause
+- On `TEST4_with_delta` the report was identical with and without multi-frame
+  outlier detection. Three independent bugs: (a) `OnlineTracker.push` only wrote
+  `Temporal_outliers_2D` when the detector was on, so a detection-**off** run on
+  reused in-memory docs kept the stale flags from a prior on-run and still dropped
+  those keypoints; (b) the outlier report chose the temporal-vs-single branch on
+  the field's *presence*, which — after (a)'s fix always writes the field — always
+  took the temporal branch and hid the single-frame `outlier_mode` results (off vs
+  robust looked identical); (c) `Solve by Frame` cleared the flags and never ran
+  the detector, so with `temporal_outliers` on it diverged from `Solve Full`,
+  breaking `Solve Full == Solve by Frame + Fix Flip + Rigid Refit + Filter All`
+  (up to ~0.21 m Computed / ~0.91 m Filtered on outlier frames; every other
+  parameter axis already matched to 0).
+
+### Method
+- `online_pipeline.OnlineTracker.push` now always writes `Temporal_outliers_2D`
+  (empty list when detection is off) — the run is authoritative.
+- `GUI.viewer._on_solve_by_frame` runs `temporal_outliers.detect_in_docs` up front
+  when `temporal_outliers` is on (causal over the ordered docs — equivalent to the
+  tracker's inline per-frame detection), else clears the field.
+- `GUI.viewer._outlier_report_lines` picks the temporal branch on a *non-empty*
+  flag, so the single-frame `outlier_mode` detection shows when multi-frame is off.
+
+### Results
+- Report now responds to both toggles; the pipeline identity holds for **every**
+  parameter combination. New `test_online_matches_batch_algo_params` (base /
+  temporal / outlier_robust / outlier_drop / stabilizer / temporal+stab /
+  clean_input) matches frame-for-frame; `test_online_run_with_detection_off_clears_stale_flags`
+  locks in the stale-flag fix; `test_outlier_report_falls_back_to_single_frame_when_temporal_empty`
+  locks in the report branch.
+
+### Also — AlgoParams audit + stale/known-issue cleanup
+- Audited every Set-Algo-Params control end-to-end: all are consumed; none is
+  globally dead, but many are scoped (joint-constrained-only; `f_scale` inert when
+  `loss=linear`; `outlier_sigma` inert when `outlier_mode=off`; temporal/stabilizer
+  are Solve-Full-only). No code change — findings only.
+- `known_issues.md` #1 (stale `test_results_errors_2d_structure`) FIXED — test now
+  asserts the variant-keyed `errors_2D_px` (`reference`/`computed`/`noisy`).
+- `known_issues.md` #5 (stabilizer silently no-ops without a `Gimbal_pose`) FIXED —
+  `Filter All` and `Solve Full` append `stabilizer ON but no Gimbal_pose …` to the
+  summary/status; new tests.
+- `known_issues.md` #9 (new) — the Scenario-results baseline curve becoming grid-row
+  gated (logged 2026-12-16 "Also") left two `test_trajectory_filter` tests asserting
+  the old always-drawn behaviour; both now show the Noisy_GT row first. FIXED.
+- Full unit suite green (658 passed, 0 failed; was 3 pre-existing failures).
+
 ## 2026-12-16 — Stabilizer filter for a re-pointing (lock-delta) camera
 
 ### Cause
