@@ -1,0 +1,24 @@
+{
+  "prototypes": [
+    {
+      "id": 0,
+      "path": "/home/borisef/data/3D_models/orlan/orlan.json",
+      "icon": "/home/borisef/data/3D_models/orlan/icon.png"
+    },
+    {
+      "id": 1,
+      "path": "/home/borisef/data/3D_models/sentinel/sentinel.json",
+      "icon": "/home/borisef/data/3D_models/sentinel/icon.png"
+    },
+    {
+      "id": 2,
+      "path": "/home/borisef/data/3D_models/bay_tb2/bay_tb2.json",
+      "icon": "/home/borisef/data/3D_models/bay_tb2/icon.png"
+    },
+    {
+      "id": 3,
+      "path": "/home/borisef/data/3D_models/karrar/karrar.json",
+      "icon": "/home/borisef/data/3D_models/karrar/icon.png"
+    }
+  ]
+}

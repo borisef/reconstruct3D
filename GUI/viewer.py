@@ -70,6 +70,7 @@ Run:
 import copy
 import json
 import os
+import re
 import sys
 
 import numpy as np
@@ -90,6 +91,7 @@ import main as algo  # noqa: E402  (solver + shared results/stats helpers)
 import trajectory_filter as tf  # noqa: E402  (temporal trajectory filtering)
 import flip_fix as ff  # noqa: E402  (per-frame up/down flip fix)
 import rigid_refit as rr  # noqa: E402  (multi-frame fixed-size pose refit)
+import prototype_based_matching as pbm  # noqa: E402  (per-frame prototype match)
 import online_pipeline as op  # noqa: E402  (single-pass real-time pipeline)
 import temporal_outliers as to  # noqa: E402  (causal multi-frame 2D outlier detector)
 from aircraft_frame import AircraftFrame  # noqa: E402
@@ -148,12 +150,13 @@ FIN_FRACTION = 0.20
 
 VIEW_OPTIONS = ["2D", "Pinhole (scheme)", "3D interactive", "3D results",
                 "2D results", "Scenario results", "Scenario: Dimensions",
-                "Scenario: Report", "Change GT"]
+                "Scenario: Report", "Prototype Matching", "Change GT"]
 VIEW_KEY = {"2D": "2D", "Pinhole (scheme)": "pinhole", "3D interactive": "3d",
             "3D results": "results", "2D results": "results2d",
             "Scenario results": "scenario_results",
             "Scenario: Dimensions": "scenario_dims",
-            "Scenario: Report": "scenario_report", "Change GT": "edit"}
+            "Scenario: Report": "scenario_report",
+            "Prototype Matching": "prototype_match", "Change GT": "edit"}
 
 # ----- Pinhole-scheme geometry (view b) ------------------------------------ #
 # The real configuration (narrow FOV, small aircraft, huge range) cannot be
@@ -715,6 +718,17 @@ class AircraftViewer:
         self._refresh_corrected_velocity()  # populate the live Computed velocity
         self._init_visibility()
 
+        # Prototype Dialog state (UI only for now): the last-loaded prototype
+        # rows, the path they came from, and the master Enable toggle. Each row
+        # is {"name","icon","body_length","wing_span","alpha","use"}; the final
+        # UNKNOWN row has no icon and blank dimensions.
+        self._prototypes = []
+        self._prototypes_path = None
+        self._prototypes_enabled = True
+        # Prototype-matching knobs (Prototype Dialog upper row + Prototype
+        # Matching view); see prototype_based_matching.DEFAULTS.
+        self._match_params = dict(pbm.DEFAULTS)
+
         self.fig = None
         self.ax = None
         self._grid = None
@@ -1217,6 +1231,14 @@ class AircraftViewer:
         self._set_save_all_enabled(False)   # until every frame is solved
         self._frame_status = self.fig.text(
             0.015, 0.115, "frame –/–", fontsize=9, family="monospace")
+
+        # Prototype Dialog: own row in the lower-left corner, under the scenario
+        # controls. Opens a Tk dialog to load/show known aircraft prototypes.
+        ax_proto = self.fig.add_axes([0.015, 0.045, 0.11, 0.045])
+        self._btn_prototype = Button(ax_proto, "Prototype\nDialog")
+        self._btn_prototype.on_clicked(self._on_prototype_dialog)
+        self._btn_prototype.label.set_fontsize(8)
+        self._btn_prototype.label.set_linespacing(0.95)
 
         # Dropdown created last so its expanded list axes is on top of every
         # other widget in z-order. The rect positions the header at the top of
@@ -2878,6 +2900,235 @@ class AircraftViewer:
         except Exception:
             pass
 
+    # ------------------------------------------------------ prototypes #
+    @staticmethod
+    def _load_prototypes(path):
+        """Parse a strict prototypes JSON into table rows.
+
+        Expects ``{"prototypes": [{"path": <model json>, "icon": <png>}, ...]}``.
+        For each entry the referenced model's ``Aircraft_Schema[0]`` supplies
+        ``bodyLength`` / ``wingSpan`` / ``wingsToBodyRatio`` (the solver's
+        "alpha"); the display name is the model file's stem. Only the first 8
+        entries are kept and a trailing UNKNOWN row is always appended. Raises
+        ``ValueError`` (with a human-readable message) on malformed input.
+        """
+        try:
+            with open(path, "r") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Could not read JSON:\n{exc}")
+        protos = doc.get("prototypes") if isinstance(doc, dict) else None
+        if not isinstance(protos, list):
+            raise ValueError('Missing or invalid "prototypes" array.')
+
+        rows = []
+        for i, entry in enumerate(protos[:8]):
+            if not isinstance(entry, dict) or "path" not in entry:
+                raise ValueError(f"Prototype #{i} has no \"path\".")
+            mpath = entry["path"]
+            try:
+                with open(mpath, "r") as fh:
+                    text = fh.read()
+                # Model files are hand-edited and often carry trailing commas;
+                # strip them so the schema still loads.
+                text = re.sub(r",(\s*[}\]])", r"\1", text)
+                model = json.loads(text)
+                schema = model["Aircraft_Schema"][0]
+            except (OSError, ValueError, KeyError, IndexError, TypeError) as exc:
+                raise ValueError(f"Bad model JSON for {mpath}:\n{exc}")
+            rows.append({
+                "name": os.path.splitext(os.path.basename(mpath))[0],
+                "icon": entry.get("icon"),
+                "body_length": schema.get("bodyLength"),
+                "wing_span": schema.get("wingSpan"),
+                "alpha": schema.get("wingsToBodyRatio"),
+                "use": True,
+            })
+        rows.append({"name": "UNKNOWN", "icon": None, "body_length": None,
+                     "wing_span": None, "alpha": None, "use": True})
+        return rows
+
+    def _on_prototype_dialog(self, _event):
+        """Open the Prototype Dialog: Load + Enable, and a table of prototypes.
+
+        UI only for now -- the ``use`` checkboxes and the Enable toggle are
+        stored on ``self`` but not yet consumed by the solver. No-op when Tk is
+        unavailable (headless/Agg backend), mirroring the other dialogs.
+        """
+        try:
+            import tkinter as tk
+            from tkinter import ttk
+            from tkinter import filedialog, messagebox
+        except Exception:
+            return
+
+        parent = getattr(tk, "_default_root", None)
+        try:
+            win = tk.Toplevel(parent) if parent is not None else tk.Tk()
+        except Exception:
+            return
+
+        win.title("Prototype Dialog")
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=12)
+        frm.grid()
+
+        enabled = tk.BooleanVar(win, bool(self._prototypes_enabled))
+        images = []   # keep PhotoImage refs alive against Tk's GC
+        use_vars = []
+
+        # Matching knobs (upper row); pre-filled from the live _match_params.
+        mp = self._match_params
+        v_mode = tk.StringVar(win, mp["error_mode"])
+        v_window = tk.StringVar(win, str(int(mp["window"])))
+        v_agg = tk.StringVar(win, mp["aggregation"])
+        v_k = tk.StringVar(win, str(int(mp["k"])))
+        v_thr = tk.StringVar(win, f"{mp['unknown_threshold']:g}")
+
+        # Table lives in its own frame so Load can rebuild it in place.
+        table = ttk.Frame(frm)
+        table.grid(row=1, column=0, columnspan=3, sticky="we", pady=(10, 0))
+
+        def _populate():
+            for child in table.winfo_children():
+                child.destroy()
+            images.clear()
+            use_vars.clear()
+            headers = ["use", "icon", "name", "BodyLength", "WingSpan", "Alpha"]
+            for c, text in enumerate(headers):
+                ttk.Label(table, text=text, font=("TkDefaultFont", 9, "bold")) \
+                    .grid(row=0, column=c, sticky="w", padx=6, pady=(0, 4))
+
+            def _fmt(v):
+                return "" if v is None else f"{v:g}"
+
+            for r, row in enumerate(self._prototypes, start=1):
+                uv = tk.BooleanVar(win, bool(row.get("use")))
+                use_vars.append((uv, row))
+                ttk.Checkbutton(table, variable=uv) \
+                    .grid(row=r, column=0, padx=6, pady=2)
+                icon = row.get("icon")
+
+                def _placeholder_icon():
+                    # No image (e.g. the UNKNOWN row): show a "?" glyph instead.
+                    ttk.Label(table, text="?",
+                              font=("TkDefaultFont", 22, "bold")) \
+                        .grid(row=r, column=1, padx=6, pady=2)
+
+                if icon and os.path.exists(icon):
+                    try:
+                        img = tk.PhotoImage(file=icon)
+                        # 20% larger thumbnail cap (was 48px) -> taller rows.
+                        while img.width() > 58 or img.height() > 58:
+                            img = img.subsample(2, 2)
+                        images.append(img)
+                        ttk.Label(table, image=img) \
+                            .grid(row=r, column=1, padx=6, pady=2)
+                    except Exception:
+                        _placeholder_icon()
+                else:
+                    _placeholder_icon()
+                ttk.Label(table, text=row.get("name", "")) \
+                    .grid(row=r, column=2, sticky="w", padx=6)
+                ttk.Label(table, text=_fmt(row.get("body_length"))) \
+                    .grid(row=r, column=3, sticky="w", padx=6)
+                ttk.Label(table, text=_fmt(row.get("wing_span"))) \
+                    .grid(row=r, column=4, sticky="w", padx=6)
+                ttk.Label(table, text=_fmt(row.get("alpha"))) \
+                    .grid(row=r, column=5, sticky="w", padx=6)
+
+        def _load():
+            path = filedialog.askopenfilename(
+                title="Open prototypes JSON",
+                initialdir=os.path.join(_ROOT, "inputs"),
+                filetypes=[("JSON", "*.json"), ("All files", "*.*")],
+                parent=win)
+            if not path:
+                return
+            try:
+                rows = self._load_prototypes(path)
+            except ValueError as exc:
+                messagebox.showerror("Invalid prototypes", str(exc), parent=win)
+                return
+            self._prototypes = rows
+            self._prototypes_path = path
+            _populate()
+
+        def _close():
+            # Persist the use flags + Enable toggle back onto the viewer.
+            for uv, row in use_vars:
+                row["use"] = bool(uv.get())
+            self._prototypes_enabled = bool(enabled.get())
+            # Parse the matching knobs; keep the previous value on a bad entry.
+            self._match_params["error_mode"] = v_mode.get()
+            self._match_params["aggregation"] = v_agg.get()
+            try:
+                self._match_params["window"] = max(1, int(float(v_window.get())))
+            except ValueError:
+                pass
+            try:
+                self._match_params["k"] = max(1, int(float(v_k.get())))
+            except ValueError:
+                pass
+            try:
+                self._match_params["unknown_threshold"] = \
+                    float(np.clip(float(v_thr.get()), 0.0, 1.0))
+            except ValueError:
+                pass
+            win.destroy()
+            # Recompute/refresh the chart so dialog changes take effect at once.
+            if self.fig is not None:
+                self.render()
+                self.fig.canvas.draw_idle()
+
+        def _cancel():
+            # Exit without persisting anything (use flags, Enable, knobs).
+            win.destroy()
+
+        top = ttk.Frame(frm)
+        top.grid(row=0, column=0, columnspan=3, sticky="w")
+        ttk.Button(top, text="Load", command=_load).pack(side="left")
+        ttk.Checkbutton(top, text="Enable", variable=enabled) \
+            .pack(side="left", padx=(12, 0))
+        # Matching knobs, inline on the same upper row.
+        ttk.Label(top, text="error").pack(side="left", padx=(16, 2))
+        ttk.Combobox(top, textvariable=v_mode, state="readonly", width=12,
+                     values=["ignore_scale", "regular"]).pack(side="left")
+        ttk.Label(top, text="window").pack(side="left", padx=(12, 2))
+        ttk.Entry(top, textvariable=v_window, width=4).pack(side="left")
+        ttk.Label(top, text="agg").pack(side="left", padx=(12, 2))
+        ttk.Combobox(top, textvariable=v_agg, state="readonly", width=9,
+                     values=["median", "kmax", "voting", "kvoting"]) \
+            .pack(side="left")
+        ttk.Label(top, text="K").pack(side="left", padx=(12, 2))
+        ttk.Entry(top, textvariable=v_k, width=3).pack(side="left")
+        ttk.Label(top, text="UNKNOWN T").pack(side="left", padx=(12, 2))
+        ttk.Entry(top, textvariable=v_thr, width=5).pack(side="left")
+
+        bar = ttk.Frame(frm)
+        bar.grid(row=2, column=0, columnspan=3, sticky="we", pady=(12, 0))
+        ttk.Button(bar, text="OK", command=_close).pack(side="left")
+        ttk.Button(bar, text="Cancel", command=_cancel) \
+            .pack(side="left", padx=(6, 0))
+
+        if self._prototypes:
+            _populate()
+
+        try:
+            if parent is not None:
+                win.transient(parent)
+            win.grab_set()
+            win.protocol("WM_DELETE_WINDOW", _close)
+            if parent is not None:
+                win.wait_window()
+            else:
+                win.mainloop()
+        except Exception:
+            try:
+                win.destroy()
+            except Exception:
+                pass
+
     def _ask_save(self):
         """Save dialog, pre-filled with the currently loaded JSON path."""
         try:
@@ -2936,6 +3187,11 @@ class AircraftViewer:
             self.ax.set_visible(True)
             self.ax.clear()
             self._render_scenario_report()
+            return
+        if self.view == "prototype_match":
+            self.ax.set_visible(False)
+            self.ax3d.set_visible(False)
+            self._render_prototype_match()
             return
         if self.view in ("3d", "edit", "results"):
             self.ax.set_visible(False)
@@ -3321,12 +3577,21 @@ class AircraftViewer:
     def _scn_axes(self):
         return (self._ax_sc2d, self._ax_sc3d, self._ax_scang, self._ax_scroll)
 
+    def _scn_zoom_axes(self):
+        """Axes that accept the frame zoom/click for the current view: the
+        stacked panels for the scenario views, the single main axes for the
+        Prototype Matching view."""
+        if self.view == "prototype_match":
+            return (self._ax_sc2d,)       # the upper score-vs-frame chart
+        return self._scn_axes()
+
     def _on_scn_press(self, event):
         """Scenario-results: start a drag/click, or reset on double-click."""
-        if self.view not in ("scenario_results", "scenario_dims") \
+        if self.view not in ("scenario_results", "scenario_dims",
+                              "prototype_match") \
                 or self._scenario is None:
             return
-        if event.inaxes not in self._scn_axes():
+        if event.inaxes not in self._scn_zoom_axes():
             return
         if event.dblclick:                       # reset to the full default view
             self._scn_xlim = None
@@ -3342,7 +3607,8 @@ class AircraftViewer:
             return
         px0, x0, ax0 = self._scn_press
         self._scn_press = None
-        if self.view not in ("scenario_results", "scenario_dims") \
+        if self.view not in ("scenario_results", "scenario_dims",
+                             "prototype_match") \
                 or self._scenario is None or x0 is None:
             return
         n = self._scenario["n"]
@@ -3351,7 +3617,7 @@ class AircraftViewer:
             self._apply_scenario_frame()
             return
         # a drag: zoom into the swept X (frame) range
-        if event.xdata is not None and event.inaxes in self._scn_axes():
+        if event.xdata is not None and event.inaxes in self._scn_zoom_axes():
             x1 = event.xdata
         else:                                    # released off-axis: invert pixel
             x1 = ax0.transData.inverted().transform((event.x, event.y))[0]
@@ -3737,6 +4003,26 @@ class AircraftViewer:
             for name, kc, kf, kg, unit in dims:
                 fv = f"{_derr(kf, kg):8.3f}" if sd["filtered"] else "     —  "
                 rows.append(f"  {name}: {_derr(kc, kg):8.3f}  {fv}  {unit}")
+
+        pm, _ = self._prototype_match_data()
+        if pm is not None:
+            labels = pm["out"]["labels"]
+            nlab = len(labels)
+            src = "Filtered" if pm["show_f"] else "Computed"
+            rows += ["", f"PROTOTYPE MATCH  ({src}, {pm['params']['error_mode']}, "
+                     f"{pm['params']['aggregation']}, n={nlab})"]
+            order = [p["name"] for p in pm["protos"]]
+            if "UNKNOWN" in labels:
+                order.append("UNKNOWN")
+            for name in order:
+                c = labels.count(name)
+                rows.append(f"  {name:<12s}: {100.0 * c / nlab:5.1f}%  "
+                            f"({c}/{nlab})")
+            none_c = labels.count(None)
+            if none_c:
+                rows.append(f"  {'(no match)':<12s}: "
+                            f"{100.0 * none_c / nlab:5.1f}%  ({none_c}/{nlab})")
+
         rows += self._outlier_report_lines()
         return rows
 
@@ -3815,6 +4101,237 @@ class AircraftViewer:
                 color="#222222",
                 bbox=dict(boxstyle="round,pad=0.6", facecolor="#f8f8f2",
                           edgecolor="#888888", alpha=0.95))
+
+    def _prototype_colors(self):
+        """Stable colour per prototype, keyed by its order in the Prototype dialog.
+
+        The colour index follows each prototype's position in ``self._prototypes``
+        (not whether it is currently checked), so unchecking some prototypes leaves
+        the rest on their original colours across the charts. UNKNOWN is always a
+        fixed grey.
+        """
+        palette = plt.rcParams["axes.prop_cycle"].by_key().get("color", [])
+        colors, idx = {}, 0
+        for r in self._prototypes:
+            name = r.get("name")
+            if name == "UNKNOWN":
+                continue
+            colors[name] = palette[idx % len(palette)] if palette else "#1f77b4"
+            idx += 1
+        colors["UNKNOWN"] = "#777777"
+        return colors
+
+    def _prototype_match_data(self):
+        """Compute the prototype-match result for the current scenario.
+
+        Shared by the Prototype Matching view and the Scenario: Report tally.
+        Returns ``(data, None)`` on success -- ``data`` holds ``results`` (per-frame
+        geometry), ``protos`` (the use-enabled prototypes), ``out``
+        (``pbm.match_sequence`` output), ``show_f`` and the effective ``params`` --
+        or ``(None, message)`` when there is nothing to classify yet.
+        """
+        if self._scenario is None:
+            return None, "Load a scenario (Load Scenario)"
+        protos = [{"name": r["name"], "L1": r["body_length"],
+                   "L2": r["wing_span"], "alpha": r["alpha"]}
+                  for r in self._prototypes
+                  if r.get("use") and r.get("name") != "UNKNOWN"
+                  and r.get("body_length") is not None]
+        if not self._prototypes_enabled or not protos:
+            return None, "Enable prototypes in the Prototype Dialog"
+        s = self._scenario_dims_series()
+        if s is None or not np.any(np.isfinite(s["bl_c"])):
+            return None, "Press Solve Full to compute the scenario"
+
+        # Per frame choose Filtered geometry when available+shown, else Computed.
+        show_f = s["filtered"] and self._variant_curve_visible(FILT)
+        results = []
+        for i in range(len(s["frames"])):
+            bl, ws, al = s["bl_c"][i], s["ws_c"][i], s["al_c"][i]
+            if show_f:
+                bf, wf, af = s["bl_f"][i], s["ws_f"][i], s["al_f"][i]
+                if np.isfinite(bf) and np.isfinite(wf) and np.isfinite(af):
+                    bl, ws, al = bf, wf, af
+            results.append(None if not (np.isfinite(bl) and np.isfinite(ws)
+                                        and np.isfinite(al))
+                           else {"L1": bl, "L2": ws, "alpha": al})
+
+        # UNKNOWN is a prototype-like row; its "use" checkbox toggles the whole
+        # UNKNOWN class (line + decision floor) on the charts.
+        use_unknown = any(r.get("name") == "UNKNOWN" and r.get("use")
+                          for r in self._prototypes)
+        params = dict(self._match_params)
+        params["use_unknown"] = use_unknown
+        out = pbm.match_sequence(results, protos, params)
+        return {"results": results, "protos": protos, "out": out,
+                "show_f": show_f, "params": params}, None
+
+    def _render_prototype_match(self):
+        """Prototype Matching view: per-frame match score, one line per prototype.
+
+        Compares each solved frame's reconstructed geometry (body length, wing
+        span, alpha/cross) against the use-enabled prototypes via
+        ``prototype_based_matching``, draws the sliding-window score per prototype
+        plus a flat UNKNOWN line, and labels each frame by whichever line is on
+        top. The source geometry is the Filtered reconstruction when the scenario
+        is filtered and the Filt row is shown, else Computed -- so the chart tracks
+        the pipeline (Solve Full / Fix Flip / Rigid Refit / Filter All) and the
+        grid toggle, like the other scenario charts.
+        """
+        # Two stacked panels reusing the scenario axes: upper = score vs frame,
+        # lower = the current frame's 2-D shape schematic.
+        x, _, w, _ = AXES_RECT
+        ax = self._ax_sc2d
+        ax2 = self._ax_sc3d
+        ax.set_position([x, 0.56, w, 0.38])
+        ax.set_visible(True)
+        ax.clear()
+        ax.set_aspect("auto")           # time-series: free aspect
+        ax2.set_position([x, 0.07, w, 0.40])
+        ax2.set_visible(True)
+        ax2.clear()
+        ax2.set_aspect("equal")         # schematic: keep aircraft proportions
+
+        def _msg(text):
+            ax.set_axis_off()
+            ax2.set_visible(False)
+            ax.text(0.5, 0.5, text, ha="center", va="center", fontsize=12,
+                    color="#555555", transform=ax.transAxes)
+
+        data, msg = self._prototype_match_data()
+        if data is None:
+            _msg(msg)
+            return
+        results, protos = data["results"], data["protos"]
+        out, show_f = data["out"], data["show_f"]
+        params = data["params"]
+        ax.set_axis_on()
+        color = self._prototype_colors()
+        for name in (p["name"] for p in protos):
+            ax.plot(out["frames"], out["scores"][name], lw=1.4,
+                    label=name, color=color[name], zorder=3)
+        if out["unknown"] is not None:
+            # For voting the UNKNOWN line is its vote fraction; otherwise it is the
+            # flat decision threshold T.
+            u_label = ("UNKNOWN"
+                       if params["aggregation"] in ("voting", "kvoting")
+                       else "UNKNOWN (T)")
+            ax.plot(out["frames"], out["unknown"], color=color["UNKNOWN"],
+                    lw=1.2, ls="--", label=u_label, zorder=3)
+
+        # Per-frame winner shown as half-transparent background bands (one span
+        # per contiguous run of the same declared label), coloured to match each
+        # prototype's curve (grey = UNKNOWN; None = no winner -> no band).
+        labels = out["labels"]
+        fr = out["frames"]
+        i = 0
+        while i < len(labels):
+            j = i
+            while j + 1 < len(labels) and labels[j + 1] == labels[i]:
+                j += 1
+            if labels[i] is not None:
+                ax.axvspan(fr[i] - 0.5, fr[j] + 0.5,
+                           color=color.get(labels[i], "#777777"),
+                           alpha=0.18, lw=0, zorder=0)
+            i = j + 1
+
+        ax.set_ylim(-0.02, 1.02)
+        ax.set_xlabel("frame")
+        ax.set_ylabel("match score")
+        src = "Filtered" if show_f else "Computed"
+        p = self._match_params
+        ax.set_title(
+            f"Prototype Matching — {src}  "
+            f"[{p['error_mode']}, window {int(p['window'])}, "
+            f"{p['aggregation']}"
+            + (f" k={int(p['k'])}"
+               if p["aggregation"] in ("kmax", "kvoting") else "")
+            + "]   (drag: zoom · click: go to frame · double-click: reset)",
+            fontsize=10)
+        ax.grid(True, linestyle=":", alpha=0.4)
+        self._legend_if_labeled(ax, loc="center right")
+        ax.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
+                   alpha=0.6, zorder=4)
+        # Current-frame label banner (what the classifier declares here).
+        idx = int(self._frame_idx)
+        if 0 <= idx < len(out["labels"]):
+            lab = out["labels"][idx]
+            ax.text(0.01, 0.98, f"frame {idx}: {lab if lab is not None else '—'}",
+                    transform=ax.transAxes, va="top", ha="left", fontsize=10,
+                    fontweight="bold", color="#b00020")
+        if self._scn_xlim is not None:
+            ax.set_xlim(*self._scn_xlim)
+
+        self._render_prototype_schematic(ax2, results, protos, color, idx)
+
+    def _render_prototype_schematic(self, ax2, results, protos, color, idx):
+        """Lower panel: the current frame's reconstructed shape (body-normalized)
+        with every prototype Procrustes-fitted onto it, plus the per-prototype
+        normalized errors.
+
+        The result is drawn as a black cross -- nose at (0, 1), tail at (0, -1),
+        wings at (+/-L2/L1, 2*alpha-1) -- so the body maps to length 2 and the
+        aircraft's proportions are preserved. Each prototype shape is fitted by a
+        scale-free similarity transform (``pbm.fit_prototype``) and overlaid in its
+        curve colour; its error is the mean residual / max(2, wing span).
+        """
+        result = results[idx] if 0 <= idx < len(results) else None
+        if result is None:
+            ax2.set_axis_off()
+            ax2.text(0.5, 0.5, f"frame {idx}: no solution",
+                     ha="center", va="center", fontsize=11, color="#555555",
+                     transform=ax2.transAxes)
+            return
+
+        def _cross(ax2, pts, col, lw, ls="-", alpha=1.0, z=3, marker="o"):
+            tail, nose, lw_, rw = pts
+            ax2.plot([tail[0], nose[0]], [tail[1], nose[1]], color=col, lw=lw,
+                     ls=ls, alpha=alpha, zorder=z)
+            ax2.plot([lw_[0], rw[0]], [lw_[1], rw[1]], color=col, lw=lw,
+                     ls=ls, alpha=alpha, zorder=z)
+            ax2.plot(pts[:, 0], pts[:, 1], linestyle="none", marker=marker,
+                     ms=5, color=col, alpha=alpha, zorder=z + 1)
+
+        try:
+            rp = pbm.normalized_points(result["L1"], result["L2"],
+                                       result["alpha"])
+        except (ValueError, KeyError, TypeError):
+            ax2.set_axis_off()
+            ax2.text(0.5, 0.5, f"frame {idx}: degenerate result",
+                     ha="center", va="center", fontsize=11, color="#555555",
+                     transform=ax2.transAxes)
+            return
+
+        mode = self._match_params["error_mode"]
+        all_pts = [rp]
+        err_lines = [f"frame {idx}  (body L1={result['L1']:.1f}m, "
+                     f"wing L2={result['L2']:.1f}m, alpha={result['alpha']:.3f})"]
+        for p in protos:
+            try:
+                fit = pbm.fit_prototype(result, p, mode)
+            except (ValueError, KeyError, TypeError):
+                continue
+            _cross(ax2, fit["fitted"], color.get(p["name"], "#888888"),
+                   lw=1.6, ls="--", alpha=0.85, z=3)
+            all_pts.append(fit["fitted"])
+            err_lines.append(f"{p['name']:<10s} err={fit['error']:.3f}")
+        # Result drawn last / on top, in black.
+        _cross(ax2, rp, "black", lw=2.6, alpha=1.0, z=5, marker="s")
+
+        pts = np.vstack(all_pts)
+        m = float(np.max(np.abs(pts))) * 1.15 or 1.0
+        ax2.set_xlim(-m, m)
+        ax2.set_ylim(-m, m)
+        ax2.axhline(0, color="#cccccc", lw=0.6, zorder=0)
+        ax2.axvline(0, color="#cccccc", lw=0.6, zorder=0)
+        ax2.grid(True, linestyle=":", alpha=0.3)
+        ax2.set_title("Current-frame shape (black) vs Procrustes-fitted "
+                      f"prototypes — {mode} error", fontsize=9)
+        ax2.text(0.01, 0.99, "\n".join(err_lines), transform=ax2.transAxes,
+                 va="top", ha="left", fontsize=8, family="monospace",
+                 color="#222222",
+                 bbox=dict(boxstyle="round,pad=0.4", facecolor="#f8f8f2",
+                           edgecolor="#999999", alpha=0.9))
 
     def _velocity_anchor_3d(self, variant):
         """Body midpoint to hang ``variant``'s velocity arrow on (3D, metres).
