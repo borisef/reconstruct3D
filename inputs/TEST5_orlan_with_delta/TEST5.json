@@ -1,0 +1,121 @@
+{
+  "FlightSegments": [
+    {
+      "startTimeInSeconds": 0.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 40.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 10.0,
+      "targetBankInDegrees": 5.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 40.0,
+      "targetBankInDegrees": 5.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 60.0,
+      "targetBankInDegrees": 10.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 80.0,
+      "targetBankInDegrees": 10.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 90.0,
+      "targetBankInDegrees": 10.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 110.0,
+      "targetBankInDegrees": 10.0,
+      "rollRateInDegreesPerSecond": 2.0,
+      "targetPitchInDegrees": 2.0,
+      "pitchRateInDegreesPerSecond": 2.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 1.0
+    },
+    {
+      "startTimeInSeconds": 200.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": 0.0,
+      "pitchRateInDegreesPerSecond": 0.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 250.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": -1.0,
+      "pitchRateInDegreesPerSecond": 1.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 300.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": 1.0,
+      "pitchRateInDegreesPerSecond": 1.0,
+      "targetSpeedInMetersPerSecond": 50.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 400.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": -1.0,
+      "pitchRateInDegreesPerSecond": 1.0,
+      "targetSpeedInMetersPerSecond": 40.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 500.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": 1.0,
+      "pitchRateInDegreesPerSecond": 1.0,
+      "targetSpeedInMetersPerSecond": 40.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    },
+    {
+      "startTimeInSeconds": 700.0,
+      "targetBankInDegrees": 0.0,
+      "rollRateInDegreesPerSecond": 0.0,
+      "targetPitchInDegrees": -0.0,
+      "pitchRateInDegreesPerSecond": 1.0,
+      "targetSpeedInMetersPerSecond": 40.0,
+      "accelerationInMetersPerSecondSquared": 0.0
+    }
+  ]
+}
