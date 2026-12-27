@@ -3,6 +3,52 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-28 — Scenario replay export (world-frame, for replayScenario)
+
+### Cause
+- No way to *watch* a scenario play out in 3D: how the aircraft flies its
+  trajectory while the fixed ground camera gimbals to track it, and how the
+  reconstruction compares to ground truth over time. The prototype match was also
+  only ever a text tally.
+
+### Method
+- New standalone converter `scenario_to_replay.py` + a **Save Replay** button
+  (`GUI.viewer._on_save_scenario_to_replay`) that export the pair of CSVs the
+  companion `replayScenario` (Rerun) project animates. Save Replay writes a
+  **world-frame** scene to `outputs/scene4replay/`:
+  - the aircraft moves along its world trajectory (`<prefix>_coords_wrt_world.json`);
+  - the camera is fixed at the battery position and only **rotates with the
+    gimbal** — its world pose per frame is recovered by a rigid fit
+    (`rigid_fit`, Kabsch) of the GT keypoints (viewer frame) onto their world
+    coordinates (camera translation came out constant ≈ battery to <1 m);
+  - the **optical axis** follows the camera's true boresight (`R @ +z`), which
+    carries the noisy lock-deltas, rather than snapping to the GT centre;
+  - GT, 3D solution and prototype are enlarged for visibility about a **common
+    centre (the GT centre)** so the GT-vs-solution difference (dominated by the
+    along-line-of-sight range error) is preserved and varies per frame, matching
+    the *View: 3D results* comparison;
+  - the solution/prototype skeletons get a **synthetic vertical stabilizer** along
+    their own reconstructed "up" axis, so a flipped (upside-down) solve is legible;
+  - a matched prototype is drawn as its **3D mesh** (`Aircraft_Mesh` from the
+    model JSON, posed onto the solution via `similarity_fit`), skipped on
+    `UNKNOWN` frames; skeleton fallback when a model has no mesh.
+  - Frames are kept in full up to `REPLAY_MAX_FRAMES` (4000) and strided down only
+    above that (`_replay_stride`).
+- `GUI.viewer._load_prototypes` now also records each prototype's model `path`
+  (so the mesh can be located); `_build_scenario_output` (Save All) additionally
+  records a `prototype_match` block.
+- `replayScenario` gained a per-pose `polyline` primitive (wireframe from explicit
+  world-space vertices) to carry the deforming skeletons.
+
+### Results
+- `outputs/scene4replay/` renders in Rerun as the scenario playing out: fixed
+  gimballing camera, aircraft on its real trajectory, GT vs solution (with fins),
+  and the prototype mesh when matched. New `unitests/test_scenario_to_replay.py`
+  (18 tests) covers the fits, rotation vector, synthetic fin (incl. flip), the
+  world builder (fixed camera / moving aircraft / boresight / fin / mesh), the
+  camera-frame `convert`, the viewer helpers and an end-to-end Save Replay on a
+  TEST5 slice. `replayScenario` adds polyline/mesh scene-builder tests.
+
 ## 2026-12-21 — Temporal-outlier correctness, pipeline identity, known-issue cleanup
 
 ### Cause

@@ -1187,8 +1187,8 @@ class AircraftViewer:
          ax_play) = _scn_row(0.205, [[scn_w],
                                      [0.040, 0.048, 0.048, 0.040, 0.060]])
         (ax_solve_full, ax_solve_by_frame, ax_fix_flip, ax_rigid_refit,
-         ax_filter_all, ax_save_all) = _scn_row(
-             0.15, [[scn_w], [scn_w] * 4, [scn_w]])
+         ax_filter_all, ax_save_all, ax_save_replay) = _scn_row(
+             0.15, [[scn_w], [scn_w] * 4, [scn_w, scn_w]])
         self._btn_load_scn = Button(ax_load_scn, "Load\nScenario")
         self._btn_load_scn.on_clicked(self._on_load_scenario)
         self._btn_solve_full = Button(ax_solve_full, "Solve\nFull")
@@ -1197,6 +1197,8 @@ class AircraftViewer:
         self._btn_solve_by_frame.on_clicked(self._on_solve_by_frame)
         self._btn_save_all = Button(ax_save_all, "Save\nAll")
         self._btn_save_all.on_clicked(self._on_save_all)
+        self._btn_save_replay = Button(ax_save_replay, "Save\nReplay")
+        self._btn_save_replay.on_clicked(self._on_save_scenario_to_replay)
         self._btn_fix_flip = Button(ax_fix_flip, "Fix\nFlip")
         self._btn_fix_flip.on_clicked(self._on_fix_flip)
         self._btn_rigid_refit = Button(ax_rigid_refit, "Rigid\nRefit")
@@ -1217,14 +1219,16 @@ class AircraftViewer:
         self._btn_play.on_clicked(lambda _e: self._on_play_toggle())
         for btn in (self._btn_load_scn, self._btn_solve_full,
                     self._btn_solve_by_frame,
-                    self._btn_save_all, self._btn_fix_flip,
+                    self._btn_save_all, self._btn_save_replay,
+                    self._btn_fix_flip,
                     self._btn_rigid_refit, self._btn_filter_all,
                     self._btn_jump_prev, self._btn_prev,
                     self._btn_next, self._btn_jump_next, self._btn_play):
             btn.label.set_fontsize(8)
         for btn in (self._btn_load_scn, self._btn_solve_full,
                     self._btn_solve_by_frame,
-                    self._btn_save_all, self._btn_fix_flip,
+                    self._btn_save_all, self._btn_save_replay,
+                    self._btn_fix_flip,
                     self._btn_rigid_refit, self._btn_filter_all):
             btn.label.set_linespacing(0.95)   # two-line labels fit the row
         self._btn_solve_full.label.set_fontweight("bold")   # the one-click run
@@ -1603,6 +1607,157 @@ class AircraftViewer:
             self._status.set_text(f"save all failed: {exc}")
         self.fig.canvas.draw_idle()
 
+    # The replay export keeps every frame up to this many; larger scenarios are
+    # strided down to about this count so the .csv stays light and scrubbable.
+    REPLAY_MAX_FRAMES = 4000
+
+    def _prototype_mesh_info(self, name):
+        """Mesh path + mesh-local keypoints for a prototype model, or None.
+
+        Reads the prototype's model JSON (``Aircraft_Mesh[0]``: ``mesh_path`` plus
+        nose/tail/wing keypoints in the mesh's own frame). Cached per name; None
+        when the model has no usable mesh (then the skeleton overlay is used).
+        """
+        cache = self.__dict__.setdefault("_proto_mesh_cache", {})
+        if name in cache:
+            return cache[name]
+        info = None
+        row = next((r for r in self._prototypes if r.get("name") == name), None)
+        if row and row.get("path"):
+            try:
+                with open(row["path"], "r") as fh:
+                    text = re.sub(r",(\s*[}\]])", r"\1", fh.read())  # trailing commas
+                m = json.loads(text).get("Aircraft_Mesh", [{}])[0]
+                mp = m.get("mesh_path")
+                kp = ("nose", "tail", "left_wing", "right_wing")
+                if mp and os.path.exists(mp) and all(k in m for k in kp):
+                    info = {"mesh_path": mp,
+                            "local": {k: np.asarray(m[k], dtype=float) for k in kp}}
+            except Exception:
+                info = None
+        cache[name] = info
+        return info
+
+    def _frame_solution_points(self, doc, prefer_filtered):
+        """Solution keypoints {tail,nose,left_wing,right_wing} in the viewer (camera)
+        frame for one doc, or None when the chosen solution is incomplete.
+
+        Prefers the Filtered trajectory when ``prefer_filtered`` (and present), else
+        the per-frame Computed solve.
+        """
+        fb = doc.get("Filtered") if prefer_filtered else None
+        pts = {}
+        for src, (k3, _k2) in SCENARIO_KP.items():
+            if fb is not None:
+                P = fb.get("coords_3d", {}).get(k3)
+                if P is None:
+                    return None
+                pts[src] = np.asarray(P, dtype=float)
+            else:
+                e = doc["Coordinates_3D"][k3].get("Computed")
+                if e is None:
+                    return None
+                pts[src] = np.array([e["X"], e["Y"], e["Z"]], dtype=float)
+        return pts
+
+    @classmethod
+    def _replay_stride(cls, n):
+        """Frame stride for the replay export: 1 up to the cap, else ceil(n/cap)."""
+        return 1 if n <= cls.REPLAY_MAX_FRAMES else -(-n // cls.REPLAY_MAX_FRAMES)
+
+    def _on_save_scenario_to_replay(self, _event=None, outdir=None):
+        """Export world-frame replay CSVs (for the replayScenario project).
+
+        Builds ``outputs/scene4replay/{primitives,poses}.csv`` with the aircraft
+        moving along its world trajectory, the camera fixed at the battery position
+        but rotating with the gimbal, and (when solved) the 3D solution and matched
+        prototype overlaid. Needs the dataset's ``<prefix>_coords_wrt_world.json``;
+        the camera world pose per frame is recovered by rigidly fitting the GT
+        keypoints (camera frame) onto their world coordinates. ``outdir`` overrides
+        the default output directory (used by tests).
+        """
+        if self._scenario is None:
+            self._show_info("Save Replay", "Load a scenario first (Load Scenario).")
+            return
+        import scenario_to_replay as s2r
+        scn = self._scenario
+        folder, prefix = scn.get("folder"), scn.get("prefix")
+        world_path = os.path.join(folder or "", (prefix or "") +
+                                  "_coords_wrt_world.json")
+        if not os.path.exists(world_path):
+            self._show_info("Save Replay",
+                            "World replay needs the dataset's\n"
+                            f"{os.path.basename(world_path)} (coords_wrt_world).")
+            return
+        try:
+            world = aio.load_json(world_path).get("coords_wrt_world", [])
+            world_by_id = {w.get("id", j): w for j, w in enumerate(world)}
+            docs, n = scn["docs"], scn["n"]
+            views, coords = scn["views"], scn["coords"]
+            times = scn.get("times")
+            prefer_filtered = bool(scn.get("filtered"))
+
+            pm, _ = self._prototype_match_data()
+            labels = pm["out"]["labels"] if pm else None
+            proto_dims = {p["name"]: p for p in pm["protos"]} if pm else {}
+
+            KP6 = ["tail", "nose", "left_wing", "right_wing", "tail_top", "center"]
+            # Keep every frame up to the cap; only stride larger scenarios.
+            stride = self._replay_stride(n)
+            frames = []
+            for i in range(0, n, stride):
+                wv = world_by_id.get(views[i].get("id", i))
+                if wv is None:
+                    continue
+                gt = {k: np.asarray(wv[k], dtype=float)
+                      for k in KP6 if wv.get(k) is not None}
+                if not all(k in gt for k in
+                           ("tail", "nose", "left_wing", "right_wing")):
+                    continue
+                # Camera world pose: fit GT (viewer frame = dataset Y-flipped) to
+                # the same points' world coordinates.
+                cc = coords[i]
+                src, dst = [], []
+                for k in KP6:
+                    if cc.get(k) is not None and wv.get(k) is not None:
+                        src.append([cc[k][0], -cc[k][1], cc[k][2]])
+                        dst.append(wv[k])
+                R, t = s2r.rigid_fit(np.array(src), np.array(dst))
+
+                sol_cam = self._frame_solution_points(docs[i], prefer_filtered)
+                solution = (None if sol_cam is None else
+                            {k: R @ sol_cam[k] + t for k in s2r.SOL_KP})
+                # Matched prototype: draw its mesh when the model has one, else a
+                # skeleton. Both are posed onto the solution; UNKNOWN frames draw
+                # neither (so the overlay vanishes there).
+                prototype, mesh = None, None
+                if labels is not None and i < len(labels) and sol_cam is not None:
+                    lab = labels[i]
+                    if lab and lab != "UNKNOWN":
+                        minfo = self._prototype_mesh_info(lab)
+                        if minfo is not None:
+                            mesh = {"name": lab, "mesh_path": minfo["mesh_path"],
+                                    "local": minfo["local"]}
+                        elif lab in proto_dims:
+                            pd = proto_dims[lab]
+                            pcam = s2r._prototype_points(sol_cam, pd["L1"],
+                                                         pd["L2"], pd["alpha"])
+                            prototype = {k: R @ pcam[k] + t for k in s2r.SOL_KP}
+
+                t_s = float(times[i]) if (times and times[i] is not None) else i
+                frames.append({"t": t_s, "cam_pos": t, "cam_R": R, "gt": gt,
+                               "solution": solution, "prototype": prototype,
+                               "mesh": mesh})
+
+            outdir = outdir or os.path.join(_ROOT, "outputs", "scene4replay")
+            n_prim, _n_rows, n_fr = s2r.build_world_replay(frames, outdir)
+            self._status.set_text(
+                f"saved replay: {os.path.relpath(outdir, _ROOT)} "
+                f"({n_fr} frames, {n_prim} primitives)")
+        except Exception as exc:  # pragma: no cover - surfaced in the GUI
+            self._status.set_text(f"save replay failed: {exc}")
+        self.fig.canvas.draw_idle()
+
     def _computed_ypr_dataset(self, doc):
         """Computed yaw/pitch/roll (deg) in the dataset Y-up frame, or None.
 
@@ -1794,6 +1949,37 @@ class AircraftViewer:
                 "params": dict(run.get("params") or rr.REFIT_PARAMS),
                 "frames": frames,
                 "pre_refit_coord_wrt_camera": prev}
+        # Prototype matching (when prototypes are loaded+enabled and the scenario
+        # is solved): record which aircraft class each frame matched. Reuses the
+        # same helper the Prototype Matching view and Scenario: Report consume, so
+        # the saved tally matches what the report prints. Omitted (helper returns
+        # None) when prototypes are off or the scenario is not fully solved.
+        pm, _ = self._prototype_match_data()
+        if pm is not None:
+            labels = pm["out"]["labels"]
+            n = len(labels)
+            order = [p["name"] for p in pm["protos"]]
+            if "UNKNOWN" in labels:
+                order.append("UNKNOWN")
+            summary = [{"name": name,
+                        "count": labels.count(name),
+                        "fraction": labels.count(name) / n}
+                       for name in order]
+            if labels.count(None):
+                summary.append({"name": "(no match)",
+                                "count": labels.count(None),
+                                "fraction": labels.count(None) / n})
+            out["prototype_match"] = {
+                "source": "Filtered" if pm["show_f"] else "Computed",
+                "params": _jsonable(pm["params"]),
+                "prototypes": _jsonable(pm["protos"]),
+                "labels": [{"id": i, "label": lab}
+                           for i, lab in enumerate(labels)],
+                "scores": _jsonable({name: list(arr) for name, arr
+                                     in pm["out"]["scores"].items()}),
+                "unknown_line": (None if pm["out"]["unknown"] is None
+                                 else _jsonable(list(pm["out"]["unknown"]))),
+                "summary": summary}
         return out
 
     def _filtered_ypr_dataset(self, block):
@@ -2939,6 +3125,7 @@ class AircraftViewer:
             rows.append({
                 "name": os.path.splitext(os.path.basename(mpath))[0],
                 "icon": entry.get("icon"),
+                "path": mpath,   # model JSON (holds Aircraft_Mesh for replay export)
                 "body_length": schema.get("bodyLength"),
                 "wing_span": schema.get("wingSpan"),
                 "alpha": schema.get("wingsToBodyRatio"),
