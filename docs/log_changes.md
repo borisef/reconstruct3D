@@ -3,6 +3,58 @@
 Implementation of the paper **"3D-2D analysis of aircraft"** (single-image 3D
 reconstruction of an aircraft modeled as a 4-keypoint cross).
 
+## 2026-12-28 — Save Replay: camera pyramid turns with the optical axis
+
+### Cause
+- In the replay the camera pyramid looked static while the optical-axis segment
+  moved. The pyramid pointed along the true boresight `R @ +z`, which misses
+  the GT centre by only ~0.003° (TEST6 median; max 0.013°), so it simply
+  followed the GT centre. The axis ends at that miss enlarged ×200 about the GT
+  centre (`aircraft_scale`), i.e. it carries the visible lock-deltas. TEST6
+  frame-to-frame turn: pyramid 0.09° vs axis 0.93° (median), up to 3° apart.
+
+### Method
+- `scenario_to_replay.build_world_replay` poses the pyramid with
+  `_align_rotation(boresight, hit_vis - cam_pos) @ R`. This is the smallest
+  rotation putting its axis on the drawn optical axis, and it keeps the
+  gimbal's roll about that axis.
+
+### Results
+- TEST6 Save Replay: pyramid vs axis direction ≤ 2e-6°; both turn a median
+  0.93°/frame (max 4.8°). Apex still fixed at the battery position.
+- Tests: `unitests/test_scenario_to_replay.py` (`_align_rotation`, pyramid
+  along the drawn axis, gimbal roll kept).
+
+## 2026-12-28 — Scenario results: robust Y-scale (3D error panel was a flat line)
+
+### Cause
+- *View: Scenario results* autoscaled every panel to its min/max. The Kalman
+  filter's start-up transient (frames 1–8: the constant-acceleration model's
+  rate/acceleration states start at zero, `trajectory_filter._ca_kalman`) puts
+  a few Filtered spikes far above the bulk, so the whole 3D error panel
+  collapsed into one horizontal line. TEST4 (user settings): Computed 3D error
+  ≤ 0.41 m, Filtered transient up to 2.68 m; 2D error panel likewise
+  (≤ 3.4 px vs a 24.3 px transient; TEST5/TEST6: 61.7 px).
+- The drag-zoom Y fit ignored the Filtered curve (and used the Computed curve
+  even when hidden).
+
+### Method
+- New `AircraftViewer._scn_fit_ylim` sets each of the four panels' Y-range
+  from the curves actually shown (Noisy / Computed / Filtered). Values above
+  `SCN_YCLIP_RATIO` (3) × the `SCN_YCLIP_PCT` (99th) percentile are left out
+  of the range and drawn as ▲ markers on the top edge in the series' colour,
+  with a "▲ N off-scale (max …)" note. With no such spike the range covers
+  every value as before. The same fit runs inside a drag-zoom window, where a
+  short window around a spike keeps the spike in range.
+- The filter transient itself is unchanged (display only).
+
+### Results
+- TEST4 3D panel: Y 0–0.73 m (was 0–2.8 m), 7 transient points off-scale;
+  2D panel: 0–8.1 px, 6 off-scale. TEST6 3D: 0–0.86 m, 3 off-scale. Body-angle
+  and roll panels are unchanged (no spikes ≥ 3× their 99th percentile).
+  Zooming onto frames 0–40 shows the full 2.68 m transient.
+- Tests: `unitests/test_viewer_scenario_results.py` (robust Y-scale section).
+
 ## 2026-12-28 — Scenario replay export (world-frame, for replayScenario)
 
 ### Cause

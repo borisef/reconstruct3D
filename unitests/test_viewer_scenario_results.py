@@ -193,6 +193,90 @@ def test_scn_renders_zoomed(viewer):
     assert viewer._ax_sc2d.get_xlim()[0] == pytest.approx(2.0, abs=0.01)
 
 
+# ── robust Y-scale (a few spikes must not flatten the curves) ─────────────────
+
+def _bulk_with_spike(n=500, spike=5.0, at=3, seed=0):
+    rng = np.random.default_rng(seed)
+    y = rng.uniform(0.05, 0.3, n)
+    y[at] = spike
+    return np.arange(n, dtype=float), y
+
+def test_fit_ylim_spike_off_scale_with_marker():
+    fig, ax = plt.subplots()
+    x, y = _bulk_with_spike()
+    AircraftViewer._scn_fit_ylim(ax, [(x, y, "C0")])
+    lo, hi = ax.get_ylim()
+    assert 0.3 <= hi < 0.5                     # fits the bulk, not the 5.0 spike
+    assert lo < 0.05
+    marks = [ln for ln in ax.get_lines() if ln.get_marker() == "^"]
+    assert len(marks) == 1
+    assert list(marks[0].get_xdata()) == [3.0]
+    assert marks[0].get_ydata()[0] == pytest.approx(hi)
+    assert any("1 off-scale" in t.get_text() and "max 5" in t.get_text()
+               for t in ax.texts)
+    plt.close(fig)
+
+def test_fit_ylim_without_spike_covers_everything():
+    fig, ax = plt.subplots()
+    x, y = _bulk_with_spike(spike=0.31)        # within the bulk's range
+    AircraftViewer._scn_fit_ylim(ax, [(x, y, "C0")])
+    assert ax.get_ylim()[1] > y.max()
+    assert not ax.texts
+    assert not [ln for ln in ax.get_lines() if ln.get_marker() == "^"]
+    plt.close(fig)
+
+def test_fit_ylim_pools_all_series():
+    # The spike lives in a second (e.g. Filtered) series; it is still clipped,
+    # and its marker takes that series' colour.
+    fig, ax = plt.subplots()
+    x, y1 = _bulk_with_spike(spike=0.2)
+    _, y2 = _bulk_with_spike(spike=9.0, seed=1)
+    AircraftViewer._scn_fit_ylim(ax, [(x, y1, "C0"), (x, y2, "C9")])
+    assert ax.get_ylim()[1] < 0.5
+    marks = [ln for ln in ax.get_lines() if ln.get_marker() == "^"]
+    assert len(marks) == 1 and marks[0].get_color() == "C9"
+    plt.close(fig)
+
+def test_fit_ylim_zoom_onto_spike_shows_it():
+    fig, ax = plt.subplots()
+    x, y = _bulk_with_spike(at=10)
+    AircraftViewer._scn_fit_ylim(ax, [(x, y, "C0")], xlim=(0.0, 20.0))
+    assert ax.get_ylim()[1] > 5.0              # a short window keeps its spike
+    assert not ax.texts
+    plt.close(fig)
+
+def test_fit_ylim_ignores_nan_and_empty():
+    fig, ax = plt.subplots()
+    ylim0 = ax.get_ylim()
+    AircraftViewer._scn_fit_ylim(ax, [(np.arange(3.0), np.full(3, np.nan), "C0")])
+    AircraftViewer._scn_fit_ylim(ax, [])
+    assert ax.get_ylim() == ylim0
+    plt.close(fig)
+
+def test_scenario_3d_panel_not_flattened_by_filter_transient(viewer):
+    # TEST4-like: Computed 3D error <= 0.4 m, Filtered start-up transient 2.7 m.
+    from viewer import FILT
+    n = 400
+    frames, e3d_c = _bulk_with_spike(n=n, spike=0.2)
+    _, e3d_f = _bulk_with_spike(n=n, spike=2.7, at=2, seed=1)
+    ones = np.ones(n)
+    s = {"frames": frames.astype(int), "e2d_c": ones, "e2d_n": ones,
+         "e3d": e3d_c, "body_angle": ones, "roll": ones,
+         "reject": np.zeros(n, bool), "has_verdict": True,
+         "filtered": {"frames": frames.astype(int), "e2d": ones, "e3d": e3d_f,
+                      "body_angle": ones, "roll": ones,
+                      "pred": np.zeros(n, bool)}}
+    viewer._scenario = {"docs": [], "n": n, "filtered": True}
+    viewer._scenario_error_series = lambda: s
+    viewer._variant_curve_visible = lambda v: v in ("Computed", FILT)
+    viewer._on_view("Scenario results")
+    assert viewer._ax_sc3d.get_ylim()[1] < 0.5
+    assert any("off-scale" in t.get_text() for t in viewer._ax_sc3d.texts)
+    viewer._scn_xlim = (0.0, 10.0)             # zoomed onto the transient
+    viewer.render()
+    assert viewer._ax_sc3d.get_ylim()[1] > 2.7
+
+
 # ── outlier report section (injected vs detected) ─────────────────────────────
 
 def _scn_with(viewer, docs):

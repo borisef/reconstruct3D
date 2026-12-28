@@ -197,6 +197,21 @@ def _rotvec(R):
     return axis / (2.0 * math.sin(ang)) * ang
 
 
+def _align_rotation(a, b):
+    """Smallest rotation taking direction ``a`` onto direction ``b`` (3x3)."""
+    a = np.asarray(a, float) / np.linalg.norm(a)
+    b = np.asarray(b, float) / np.linalg.norm(b)
+    v, c = np.cross(a, b), float(np.dot(a, b))
+    if c < -1.0 + 1e-12:                       # opposite: half-turn about any normal
+        n = np.cross(a, [1.0, 0.0, 0.0])
+        if np.linalg.norm(n) < 1e-6:
+            n = np.cross(a, [0.0, 1.0, 0.0])
+        n /= np.linalg.norm(n)
+        return 2.0 * np.outer(n, n) - np.eye(3)
+    K = np.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
+    return np.eye(3) + K + K @ K / (1.0 + c)
+
+
 # Keypoints used for the world GT skeleton and its edges (fuselage, wing, fin).
 WORLD_GT_KP = ["tail", "nose", "left_wing", "right_wing", "tail_top"]
 # Keypoint order for fitting a prototype mesh onto the solution.
@@ -245,8 +260,9 @@ def build_world_replay(frames, outdir, aircraft_scale=200.0, radius=0.0):
     The camera stays at its (fixed) ``cam_pos`` and only rotates via ``cam_R`` (the
     gimbal); the aircraft moves along its world trajectory. Skeletons are enlarged
     by ``aircraft_scale`` about their own centre for visibility (so is the mesh);
-    the camera pyramid is drawn at half the plane's size and the optical axis stays
-    true.
+    the optical axis ends at the boresight's miss of the GT centre enlarged by the
+    same factor, and the camera pyramid (half the plane's size) points along that
+    drawn axis, so the two move together.
 
     Returns (n_primitives, n_pose_rows, n_frames).
     """
@@ -317,7 +333,6 @@ def build_world_replay(frames, outdir, aircraft_scale=200.0, radius=0.0):
             center = 0.5 * (gt["tail"] + gt["nose"])
         center = np.asarray(center, float)
 
-        add_poly(t, ID_CAMERA, [cam_pos + R @ v for v in pyr_local])
         # Optical axis along the camera's true boresight (carries the noisy
         # lock-deltas, so it does not sit dead-centre on the aircraft). The tiny
         # miss is enlarged about the GT centre by the same factor as the aircraft
@@ -327,6 +342,13 @@ def build_world_replay(frames, outdir, aircraft_scale=200.0, radius=0.0):
         boresight = R @ np.array([0.0, 0.0, 1.0])
         hit = cam_pos + rng * boresight
         hit_vis = center + aircraft_scale * (hit - center)
+        # The pyramid points along the drawn (enlarged) axis, keeping the
+        # gimbal's roll about it. Along the true boresight it would follow the
+        # GT centre (TEST6 miss ~0.003 deg) and look static next to the axis.
+        R_vis = R
+        if np.linalg.norm(hit_vis - cam_pos) > 1e-9:
+            R_vis = _align_rotation(boresight, hit_vis - cam_pos) @ R
+        add_poly(t, ID_CAMERA, [cam_pos + R_vis @ v for v in pyr_local])
         add_poly(t, ID_AXIS, [cam_pos, hit_vis])
         # All aircraft skeletons/mesh are enlarged about the COMMON GT centre, so
         # the GT-vs-solution difference (dominated by the along-LOS range error)

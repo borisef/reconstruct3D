@@ -164,6 +164,69 @@ def test_world_replay_optical_axis_follows_boresight(tmp_path):
     assert np.linalg.norm(end - center) > 1.0
 
 
+def _pyr_dir(row):
+    p = _unpack(row["points"])
+    d = p[1:].mean(axis=0) - p[0]               # apex -> base centre
+    return d / np.linalg.norm(d)
+
+
+def _axis_dir(row):
+    p = _unpack(row["points"])
+    d = p[1] - p[0]
+    return d / np.linalg.norm(d)
+
+
+def _tilt_x(rad):
+    c, s = np.cos(rad), np.sin(rad)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+@pytest.mark.parametrize("a, b", [([0, 0, 1], [0.3, -0.2, 1.0]),
+                                  ([1, 2, 3], [1, 2, 3]),
+                                  ([0, 0, 1], [0, 0, -1]),
+                                  ([1, 0, 0], [-1, 0, 0])])
+def test_align_rotation_maps_a_onto_b(a, b):
+    Ra = s2r._align_rotation(a, b)
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    np.testing.assert_allclose(Ra @ (a / np.linalg.norm(a)),
+                               b / np.linalg.norm(b), atol=1e-9)
+    np.testing.assert_allclose(Ra.T @ Ra, np.eye(3), atol=1e-9)
+    assert np.linalg.det(Ra) == pytest.approx(1.0)
+
+
+def test_world_replay_pyramid_points_along_drawn_axis(tmp_path):
+    # The pyramid must turn with the drawn (enlarged-miss) optical axis, not
+    # follow the GT centre along the tiny true boresight.
+    cam_pos = np.zeros(3)
+    center = np.array([0.0, 0.0, 1000.0])
+    frames = [_world_frame(float(k), cam_pos, _tilt_x(m), center)
+              for k, m in enumerate((0.0, 1e-4, -1e-4))]
+    s2r.build_world_replay(frames, str(tmp_path), aircraft_scale=200.0)
+    poses = _poses_by_pid(_read_csv(tmp_path / "poses.csv"))
+    pyr = [_pyr_dir(r) for r in poses[s2r.ID_CAMERA]]
+    axs = [_axis_dir(r) for r in poses[s2r.ID_AXIS]]
+    for p, a in zip(pyr, axs):
+        np.testing.assert_allclose(p, a, atol=1e-9)
+    # a ±1e-4 rad miss enlarged x200 is ±0.02 rad: frames 1 -> 2 turn 0.04 rad
+    turn = np.arccos(np.clip(np.dot(pyr[1], pyr[2]), -1, 1))
+    assert turn == pytest.approx(0.04, rel=0.05)
+    for r in poses[s2r.ID_CAMERA]:                # apex stays at the camera
+        np.testing.assert_allclose(_unpack(r["points"])[0], cam_pos, atol=1e-9)
+
+
+def test_world_replay_pyramid_keeps_gimbal_roll(tmp_path):
+    # Rolling the camera about its boresight (no miss) rolls the pyramid base.
+    cam_pos = np.zeros(3)
+    center = np.array([0.0, 0.0, 1000.0])
+    frames = [_world_frame(0.0, cam_pos, np.eye(3), center),
+              _world_frame(1.0, cam_pos, _rot_z(30.0), center)]
+    s2r.build_world_replay(frames, str(tmp_path))
+    poses = _poses_by_pid(_read_csv(tmp_path / "poses.csv"))
+    c0 = _unpack(poses[s2r.ID_CAMERA][0]["points"])[1]
+    c1 = _unpack(poses[s2r.ID_CAMERA][1]["points"])[1]
+    np.testing.assert_allclose(c1, _rot_z(30.0) @ c0, atol=1e-6)
+
+
 def test_world_replay_solution_has_fin(tmp_path):
     cam_pos = np.array([0.0, 0.0, 10.0])
     center = np.array([0.0, 0.0, 500.0])

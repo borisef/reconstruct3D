@@ -235,6 +235,11 @@ SCN_NOISY = "#ff7f0e"     # Noisy_GT (orange)
 SCN_COMPUTED = "#1f77b4"  # Computed (blue)
 SCN_FILTERED = "#17becf"  # Filtered, temporal trajectory filter (cyan)
 SCN_GT = "#333333"        # GT reference (dark grey)
+# Scenario-results Y-scale: values above SCN_YCLIP_RATIO x the SCN_YCLIP_PCT-th
+# percentile of the shown curves (e.g. the Kalman filter's start-up transient)
+# are drawn as off-scale markers instead of setting the Y-range.
+SCN_YCLIP_PCT = 99.0
+SCN_YCLIP_RATIO = 3.0
 
 # ----- "Change GT" editing view -------------------------------------------- #
 # Same 3D scene; the camera starts at preset "4" and is driven by the mouse,
@@ -3831,12 +3836,61 @@ class AircraftViewer:
                 marker="x", markersize=7, markeredgewidth=1.6, color="#d62728",
                 zorder=5, label=("rejected" if label else None))
 
+    @staticmethod
+    def _scn_fit_ylim(ax, series, xlim=None):
+        """Y-limits of a scenario error panel that keep the bulk readable.
+
+        ``series`` is a list of ``(frames, values, colour)`` for the curves
+        drawn on ``ax``; ``xlim`` restricts the fit to the visible frame range.
+        Plain min/max autoscaling lets a few spikes (typically the Kalman
+        filter's start-up transient: TEST4 Filtered 3D error 2.7 m vs a bulk
+        <= 0.4 m) flatten every curve into a line. Here values above
+        ``SCN_YCLIP_RATIO`` x the ``SCN_YCLIP_PCT``-th percentile are left out
+        of the range and drawn as ▲ markers on the top edge, with a note giving
+        their count and maximum. A short window (e.g. a drag-zoom onto a spike)
+        has its spike at the percentile, so nothing is clipped there.
+        """
+        prepared = []
+        for x, y, colour in series:
+            x = np.asarray(x, float)
+            y = np.asarray(y, float)
+            m = np.isfinite(y)
+            if xlim is not None:
+                m &= (x >= xlim[0]) & (x <= xlim[1])
+            prepared.append((x[m], y[m], colour))
+        vals = np.concatenate([y for _x, y, _c in prepared]) if prepared \
+            else np.array([])
+        if vals.size == 0:
+            return
+        ref = float(np.percentile(vals, SCN_YCLIP_PCT))
+        cap = SCN_YCLIP_RATIO * ref if ref > 0.0 else np.inf
+        lo, hi = float(vals.min()), float(vals[vals <= cap].max())
+        pad = 0.05 * ((hi - lo) or abs(hi) or 1.0)
+        top = hi + pad
+        ax.set_ylim(lo - pad, top)
+        off = vals > top
+        if not off.any():
+            return
+        for x, y, colour in prepared:
+            k = y > top
+            if k.any():
+                ax.plot(x[k], np.full(int(k.sum()), top), linestyle="none",
+                        marker="^", markersize=6, color=colour, clip_on=False,
+                        zorder=6)
+        ax.text(0.005, 0.96, f"▲ {int(off.sum())} off-scale "
+                f"(max {float(vals.max()):.3g})", transform=ax.transAxes,
+                ha="left", va="top", fontsize=8, color="#555555", zorder=7,
+                bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none",
+                          alpha=0.7))
+
     def _render_scenario_results(self):
         """Error over the whole scenario in four stacked panels: 2D (Computed-vs-
         GT and the Noisy-vs-GT baseline, px), 3D (Computed-vs-GT, m), body-axis
         angle (yaw+pitch, deg) and roll (deg). Every panel uses the same
         variant colours (Noisy orange, Computed blue, Filtered dashed cyan).
-        "joint constrained" rejected frames are shaded red across all panels."""
+        "joint constrained" rejected frames are shaded red across all panels.
+        Each panel's Y-range fits the bulk of its curves; isolated spikes far
+        above it are drawn as off-scale markers (``_scn_fit_ylim``)."""
         ax2d, ax3d = self._ax_sc2d, self._ax_sc3d
         axang, axroll = self._ax_scang, self._ax_scroll
         x, _, w, _ = AXES_RECT                      # four-panel stack
@@ -3933,25 +3987,25 @@ class AircraftViewer:
             a.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
                       alpha=0.6, zorder=4)
 
-        # Apply the drag-zoom X range, rescaling each Y to the visible window.
-        if self._scn_xlim is not None:
-            lo, hi = self._scn_xlim
-            m = (frames >= lo) & (frames <= hi)
-
-            def _yfit(a, *series):
-                a.set_xlim(lo, hi)
-                vals = np.concatenate([np.asarray(sr, float)[m] for sr in series]) \
-                    if (m.any() and series) else np.array([])
-                vals = vals[np.isfinite(vals)]
-                if vals.size:
-                    pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
-                    a.set_ylim(vals.min() - pad, vals.max() + pad)
-
-            _yfit(ax2d, *([s["e2d_c"]] if show_c else []),
-                  *([s["e2d_n"]] if show_n else []))
-            _yfit(ax3d, s["e3d"])
-            _yfit(axang, s["body_angle"])
-            _yfit(axroll, s["roll"])
+        # Fit each panel's Y to the shown curves (robust to a few spikes; see
+        # _scn_fit_ylim), within the drag-zoom X range when one is set.
+        xlim = self._scn_xlim
+        if xlim is not None:
+            for a in (ax2d, ax3d, axang, axroll):
+                a.set_xlim(*xlim)
+        f = s.get("filtered") if show_f else None
+        for a, kc, kf, extra in (
+                (ax2d, "e2d_c", "e2d",
+                 [(frames, s["e2d_n"], SCN_NOISY)] if show_n else []),
+                (ax3d, "e3d", "e3d", []),
+                (axang, "body_angle", "body_angle", []),
+                (axroll, "roll", "roll", [])):
+            series = list(extra)
+            if show_c:
+                series.append((frames, s[kc], SCN_COMPUTED))
+            if f:
+                series.append((f["frames"], f[kf], SCN_FILTERED))
+            self._scn_fit_ylim(a, series, xlim)
 
     def _plot_filtered_series(self, ax, s, key):
         """Overlay the Filtered-vs-GT error for ``key`` on a scenario subplot.
