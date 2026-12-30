@@ -165,7 +165,9 @@ DEFAULT_ALGO_PARAMS = {
 }
 
 # Per-keypoint confidence weights for "joint constrained" (the Set Weights form).
-# Weights derive from the random keypoint offset; see compute_weights().
+# Weights derive from the random keypoint offset; see compute_weights(). NOTE:
+# this is the only solver input derived from 2D GT ("cheating" -- a synthetic
+# oracle); set disable_weights=True for real or fair-evaluation runs.
 WEIGHT_RELATION_OPTIONS = ["linear", "pow2", "sqrt"]
 DEFAULT_WEIGHT_PARAMS = {
     "disable_weights": False,             # True -> all weights 1 (scores=None)
@@ -292,8 +294,14 @@ def compute_weights(doc, wparams, source="Noisy_GT"):
     Weights derive from the random keypoint offset -- the pixel error of each
     ``source`` keypoint vs its GT. This is a SIMULATION ORACLE: it needs GT, so
     it models a detector whose confidence tracks its true error and cannot run
-    on real data (use the detector's own scores there). Pipeline (paper Part
-    III, Set Weights form):
+    on real data (use the detector's own scores there).
+
+    WARNING -- this is the ONE place the solver reads 2D GT, and it feeds the
+    result (via ``scores``): it is "cheating" in the sense that GT is meant to be
+    evaluation-only. It is a deliberate synthetic-experiment tool and MUST be
+    disabled (``disable_weights=True``) for any real or fair-evaluation run; with
+    ``input_noisy=False`` it is self-neutralising (source==GT -> equal weights).
+    Pipeline (paper Part III, Set Weights form):
 
       1. error per keypoint, e_i = |source_i - GT_i| in pixels;
       2. min-max normalise the four errors to t in [0, 1] (smallest -> 0);
@@ -436,6 +444,8 @@ def solve_document(doc, params=None, weights=None):
                            doc["Coordinates_2D"][name][source]["v"]]
                           for name in aio.KEYPOINTS_2D], dtype=float)
         # Per-keypoint confidence weights (Set Weights); None -> equal weights.
+        # NB: compute_weights reads 2D GT (a synthetic oracle, see its docstring)
+        # -- the only GT the solver ever consumes; disable_weights=True avoids it.
         wp = weight_params(doc, weights)
         wdict = compute_weights(doc, wp, source)
         scores = (np.array([wdict[name] for name in aio.KEYPOINTS_2D])

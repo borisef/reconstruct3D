@@ -586,11 +586,11 @@ def test_viewer_scenario_doc_loads_and_noises_the_fin_tip(viewer):
     from viewer import load_scenario, scenario_doc
     scn = load_scenario(TEST4)
     d = scenario_doc(scn, 3085)
-    fx, fy, cx, cy = aio.camera_intrinsics(d["Camera_parameters"])
-    tt = scn["coords"][3085]["tail_top"]
+    # The 2D GT (fin tip included) is the measured camera_view pixel, not a
+    # re-projection of the 3D GT -- the solver's real input.
+    tt = scn["views"][3085]["tail_top"]
     gt = d["Tail_top_2D"]["GT"]
-    assert [gt["u"], gt["v"]] == pytest.approx(list(aio.project_pixel(
-        np.array([tt[0], -tt[1], tt[2]]), fx, fy, cx, cy)))
+    assert [gt["u"], gt["v"]] == pytest.approx(tt)
     assert (d.get("Tail_top_2D") or {}).get("Noisy_GT") is None
     viewer._noise_seed = 0
     viewer._sample_noisy_doc(d, "2D", 0.75, frame=3085)

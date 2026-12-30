@@ -439,9 +439,14 @@ def _write_scenario(folder, n=3, with_traj=True):
     kp = {"tail": [0, 0, 995.0], "nose": [0, 0, 1005.0],
           "left_wing": [-6, 0, 1000.0], "right_wing": [6, 0, 1000.0],
           "center": [0, 0, 1000.0]}
+    # The measured 2D keypoints (camera_view) are the solver's real input.
+    kp2d = {"tail": [256.0, 256.0], "nose": [256.0, 266.0],
+            "left_wing": [250.0, 256.0], "right_wing": [262.0, 256.0],
+            "center": [256.0, 256.0]}
     files = {
         "S_camera.json": {"H": 512, "W": 512, "FOV_H": 0.5, "FOV_V": 0.5},
-        "S_camera_view.json": {"camera_view": [{"id": i} for i in range(n)]},
+        "S_camera_view.json": {"camera_view": [
+            dict(kp2d, id=i) for i in range(n)]},
         "S_coords_wrt_camera.json": {"coords_wrt_camera": [
             dict(kp, id=i) for i in range(n)]},
     }

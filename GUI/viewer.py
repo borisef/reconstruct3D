@@ -17,7 +17,7 @@ Controls (left panel):
     wing, Y tail->nose, Z up; origin [0,0,0] at the aircraft centre, between
     tail and nose) drawn as a triad in the pinhole views (b) and (c).
   * A "View" dropdown (2D / Pinhole / 3D interactive / 3D results /
-    Change GT) -- one line.
+    3D trajectory / Change GT) -- one line.
   * Load JSON / Save JSON / "Solve" buttons and a status line. Solve calls
     main.solve_document(doc, params=...) with the current algorithm
     parameters; Save always asks where to save (dialog pre-filled with the
@@ -94,6 +94,7 @@ import rigid_refit as rr  # noqa: E402  (multi-frame fixed-size pose refit)
 import prototype_based_matching as pbm  # noqa: E402  (per-frame prototype match)
 import online_pipeline as op  # noqa: E402  (single-pass real-time pipeline)
 import temporal_outliers as to  # noqa: E402  (causal multi-frame 2D outlier detector)
+import reconstruction_utils as ru  # noqa: E402  (pose math + gimbal camera->world rotation)
 from aircraft_frame import AircraftFrame  # noqa: E402
 
 
@@ -150,12 +151,14 @@ FIN_FRACTION = 0.20
 
 VIEW_OPTIONS = ["2D", "Pinhole (scheme)", "3D interactive", "3D results",
                 "2D results", "Scenario results", "Scenario: Dimensions",
-                "Scenario: Report", "Prototype Matching", "Change GT"]
+                "Scenario: Report", "3D trajectory", "Prototype Matching",
+                "Change GT"]
 VIEW_KEY = {"2D": "2D", "Pinhole (scheme)": "pinhole", "3D interactive": "3d",
             "3D results": "results", "2D results": "results2d",
             "Scenario results": "scenario_results",
             "Scenario: Dimensions": "scenario_dims",
             "Scenario: Report": "scenario_report",
+            "3D trajectory": "trajectory",
             "Prototype Matching": "prototype_match", "Change GT": "edit"}
 
 # ----- Pinhole-scheme geometry (view b) ------------------------------------ #
@@ -394,12 +397,18 @@ def load_scenario(folder):
 
     camera = aio.load_json(_p("_camera.json"))
     views = aio.load_json(vf)["camera_view"]
-    coords = aio.load_json(_p("_coords_wrt_camera.json"))["coords_wrt_camera"]
+    # 3D ground truth (coords_wrt_camera) is optional: a real-data scenario ships
+    # only the measured 2D keypoints + metadata. Without it the scenario still
+    # loads and solves off the 2D measurements; the GT-scored charts (3D error,
+    # attitude) are hidden rather than shown empty (see has_3d_gt below).
+    coords_path = _p("_coords_wrt_camera.json")
+    coords = (aio.load_json(coords_path)["coords_wrt_camera"]
+              if os.path.exists(coords_path) else None)
     meta_path = _p("_metadata.json")
     meta = (aio.load_json(meta_path)["metadata"]
             if os.path.exists(meta_path) else None)
 
-    n = min(len(views), len(coords))
+    n = len(views) if coords is None else min(len(views), len(coords))
     if meta is not None:
         n = min(n, len(meta))
     times = None
@@ -416,15 +425,52 @@ def load_scenario(folder):
         pose = {r.get("id"): r
                 for r in aio.load_json(gimbal_path).get("gimbal_poses", [])}
         gimbal = [pose.get(views[i].get("id", i)) for i in range(n)]
+    # Optional GT dimensions reference for the Scenario: Dimensions view when
+    # there is no 3D GT -- a ``*_aircraft.json`` dropped in the scenario folder.
+    dims_ref = _load_dims_ref(folder)
     return {"camera": camera, "views": views, "coords": coords, "meta": meta,
             "times": times, "gimbal": gimbal, "folder": folder, "prefix": prefix,
-            "n": n}
+            "n": n, "has_3d_gt": coords is not None, "dims_ref": dims_ref}
+
+
+def _load_dims_ref(folder):
+    """GT aircraft dimensions from a ``*_aircraft.json`` in ``folder``, or None.
+
+    Supplies the horizontal reference line in the Scenario: Dimensions view for a
+    scenario without 3D GT. Parses ``Aircraft_Schema[0]`` (``bodyLength`` [m],
+    ``wingSpan`` [m], ``wingsToBodyRatio`` -> cross in 0..1) into the key names
+    ``aircraft_stats`` uses (``body_len`` / ``wing_span`` / ``cross``). Any
+    missing/malformed file yields None.
+    """
+    import glob
+    hits = sorted(glob.glob(os.path.join(folder, "*_aircraft.json")))
+    if not hits:
+        return None
+    try:
+        schema = aio.load_json(hits[0])["Aircraft_Schema"][0]
+        ref = {}
+        if schema.get("bodyLength") is not None:
+            ref["body_len"] = float(schema["bodyLength"])
+        if schema.get("wingSpan") is not None:
+            ref["wing_span"] = float(schema["wingSpan"])
+        if schema.get("wingsToBodyRatio") is not None:
+            ref["cross"] = float(schema["wingsToBodyRatio"])
+        return ref or None
+    except (KeyError, IndexError, TypeError, ValueError):
+        return None
 
 
 def scenario_doc(scn, i):
-    """Build the standard reconstruction document for scenario frame ``i``."""
+    """Build the standard reconstruction document for scenario frame ``i``.
+
+    With 3D GT (``scn["coords"]``) the 2D GT is the exact projection of the
+    (Y-flipped) 3D GT. Without it -- a real-data scenario carrying only the
+    measured 2D keypoints -- those pixels are taken directly as the 2D GT and the
+    3D GT blocks are left null (the document schema is otherwise identical, so the
+    shared error/stats helpers simply report None for anything needing 3D GT).
+    """
     cam = scn["camera"]
-    coords = scn["coords"][i]
+    coords = scn["coords"][i] if scn["coords"] is not None else None
     meta = scn["meta"][i] if scn["meta"] is not None else None
 
     doc = {
@@ -438,27 +484,30 @@ def scenario_doc(scn, i):
         "Coordinates_2D": {},
     }
     # The dataset uses a Y-up (left-handed) camera frame; this viewer's pinhole
-    # model uses the standard Y-down convention. Negating Y on every 3D vector
-    # converts between them and makes project_pixel(3D) reproduce the dataset's
-    # own stored 2D (verified on all four keypoints, to ~0.005 px). We take the
-    # 2D GT as that exact projection so the viewer's 2D==projection invariant
-    # holds and scenario navigation needs no per-frame consistency correction.
+    # model uses the standard Y-down convention. Negating Y on a 3D vector
+    # converts between them (used for the 3D GT and the velocity).
     def _yflip(v):
         return None if v is None else [v[0], -v[1], v[2]]
 
-    fx, fy, cx, cy = aio.camera_intrinsics(doc["Camera_parameters"])
+    # The 2D keypoints are ALWAYS the measured camera_view pixels -- the solver's
+    # real input, identical whether or not the scenario ships 3D GT. The 3D GT,
+    # when present, is used only to SCORE the result, never to re-derive the 2D
+    # input: re-projecting it reproduces the stored pixels only to ~0.01 px, and
+    # at this narrow FOV the (near-unobservable) trajectory filter amplifies that
+    # into metres -- so a with-GT and a without-GT run of the same data would
+    # otherwise diverge. Range reference likewise comes from the measured 2D
+    # center (the 2D and 3D decisions agree on every TEST4/TEST5 frame).
+    view = scn["views"][i]
     for src, (k3, k2) in SCENARIO_KP.items():
-        P = _yflip(coords[src])
-        doc["Coordinates_3D"][k3] = aio.variant_block(
-            aio.VARIANTS_3D, GT=aio.vec3(P))
-        px = aio.project_pixel(np.asarray(P, dtype=float), fx, fy, cx, cy)
-        doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(px))
+        P = _yflip(coords[src]) if coords is not None else None
+        doc["Coordinates_3D"][k3] = aio.variant_block(aio.VARIANTS_3D,
+                                                      GT=aio.vec3(P))
+        doc["Coordinates_2D"][k2] = aio.variant_block(GT=aio.vec2(view[src]))
     # The fin tip (tail_top), when the dataset has it: an illustration-only 2D
     # keypoint (drawn schematically); neither the solvers nor FixFlip use it.
-    if coords.get("tail_top") is not None:
-        P = np.asarray(_yflip(coords["tail_top"]), dtype=float)
-        doc["Tail_top_2D"] = aio.variant_block(
-            GT=aio.vec2(aio.project_pixel(P, fx, fy, cx, cy)))
+    if view.get("tail_top") is not None:
+        doc["Tail_top_2D"] = aio.variant_block(GT=aio.vec2(view["tail_top"]))
+    ref = scenario_range_reference_2d(view)
     # Velocity + range come from the metadata (per the dataset's own fields).
     vel_gt = meta["velocity_wrt_camera"] if meta else None
     rng_gt = meta["range"] if meta else None
@@ -467,7 +516,6 @@ def scenario_doc(scn, i):
     # The metadata range is |center|, and the dataset's "center" is the wing
     # midpoint (not the body midpoint the paper's solvers assume); record which
     # one so the solvers (range_reference="auto") anchor the range correctly.
-    ref = scenario_range_reference(coords)
     if ref is not None:
         doc["Range_reference"] = ref
     # Frame time [s] for the trajectory filter (non-uniform frame rates).
@@ -486,25 +534,39 @@ def scenario_doc(scn, i):
     return doc
 
 
-def scenario_range_reference(coords):
-    """"wing_center" / "body_center" from a frame's dataset ``center``, or None.
+def _center_reference(points, dim):
+    """"wing_center" / "body_center" for a frame's ``center``, or None.
 
-    Picks the keypoint midpoint (wings or body) that the dataset's ``center``
-    point coincides with; None when the frame has no usable center.
+    ``points`` maps ``center`` / ``left_wing`` / ``right_wing`` / ``tail`` /
+    ``nose`` to ``dim``-length coordinate lists (3D camera coords or 2D pixels).
+    Picks the keypoint midpoint (wings or body) the ``center`` coincides with.
     """
-    c = coords.get("center")
     try:
-        c = np.asarray(c, dtype=float)
-        wing = 0.5 * (np.asarray(coords["left_wing"], float)
-                      + np.asarray(coords["right_wing"], float))
-        body = 0.5 * (np.asarray(coords["tail"], float)
-                      + np.asarray(coords["nose"], float))
+        c = np.asarray(points.get("center"), dtype=float)
+        wing = 0.5 * (np.asarray(points["left_wing"], float)
+                      + np.asarray(points["right_wing"], float))
+        body = 0.5 * (np.asarray(points["tail"], float)
+                      + np.asarray(points["nose"], float))
     except (TypeError, ValueError, KeyError):
         return None
-    if c.shape != (3,):
+    if c.shape != (dim,):
         return None
     dw, db = np.linalg.norm(c - wing), np.linalg.norm(c - body)
     return "wing_center" if dw <= db else "body_center"
+
+
+def scenario_range_reference(coords):
+    """"wing_center" / "body_center" from a frame's 3D dataset ``center``, or None."""
+    return _center_reference(coords, 3)
+
+
+def scenario_range_reference_2d(view):
+    """"wing_center" / "body_center" from a frame's measured 2D ``center``, or None.
+
+    The no-3D-GT fallback: the metadata range is still ``|center|``, so the range
+    anchor must know which keypoint midpoint the 2D ``center`` sits on. Decided in
+    pixel space (the projection preserves which midpoint is nearer here)."""
+    return _center_reference(view, 2)
 
 
 # --------------------------------------------------------------------------- #
@@ -701,6 +763,7 @@ class AircraftViewer:
         self.visible = {}
         self._undo_stack = []      # GT snapshots for the Change-GT view
         self._edit_anchor = None   # frozen virtual-scene anchor (edit view)
+        self._traj_diff = False    # 3D-trajectory view: Space toggles abs/diff
         self.noise_target = "2D"   # radio: which Noisy_GT block to re-sample
         self.noise_sigma = {t: p["default"] for t, p in NOISE_PARAMS.items()}
         self.outlier_prob = 0.0    # per-keypoint gross-outlier rate in 2D Noisy_GT
@@ -1043,6 +1106,12 @@ class AircraftViewer:
         self._ax_scroll = self.fig.add_axes([x, 0.08, w, 0.17])  # roll (°)
         for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang,
                   self._ax_scroll):
+            a.set_visible(False)
+        # 3D-trajectory view: seven stacked time-series axes (X, Y, Z, Yaw,
+        # Pitch, Roll, Range over frames), hidden until that view is selected.
+        # Their exact positions are set each render in _render_trajectory.
+        self._ax_traj = [self.fig.add_axes([x, 0.08, w, 0.11]) for _ in range(7)]
+        for a in self._ax_traj:
             a.set_visible(False)
 
         # Free the arrow keys from matplotlib's default back/forward bindings so
@@ -3362,7 +3431,7 @@ class AircraftViewer:
         # The scenario-results view owns its own stacked axes; keep them hidden
         # for every other view.
         for a in (self._ax_sc2d, self._ax_sc3d, self._ax_scang,
-                  self._ax_scroll):
+                  self._ax_scroll, *self._ax_traj):
             a.set_visible(False)
         if self.view == "scenario_results":
             self.ax.set_visible(False)
@@ -3379,6 +3448,11 @@ class AircraftViewer:
             self.ax.set_visible(True)
             self.ax.clear()
             self._render_scenario_report()
+            return
+        if self.view == "trajectory":
+            self.ax.set_visible(False)
+            self.ax3d.set_visible(False)
+            self._render_trajectory()
             return
         if self.view == "prototype_match":
             self.ax.set_visible(False)
@@ -3762,8 +3836,12 @@ class AircraftViewer:
             px = fb["coords_2d"].get(k)
             t2[k] = {"GT": c2[k].get("GT"),
                      "Computed": None if px is None else aio.vec2(px)}
+        # Carry the gimbal pose so the filtered keypoints can be mapped to the
+        # world frame (the 3D-trajectory view's _world_pose); harmless to the
+        # error helpers, which ignore it.
         return {"Camera_parameters": d["Camera_parameters"],
-                "Coordinates_3D": t3, "Coordinates_2D": t2}
+                "Coordinates_3D": t3, "Coordinates_2D": t2,
+                "Gimbal_pose": d.get("Gimbal_pose")}
 
     # ----------------------------------- scenario-results interaction #
     def _scn_axes(self):
@@ -3775,12 +3853,14 @@ class AircraftViewer:
         Prototype Matching view."""
         if self.view == "prototype_match":
             return (self._ax_sc2d,)       # the upper score-vs-frame chart
+        if self.view == "trajectory":
+            return tuple(self._ax_traj)
         return self._scn_axes()
 
     def _on_scn_press(self, event):
         """Scenario-results: start a drag/click, or reset on double-click."""
         if self.view not in ("scenario_results", "scenario_dims",
-                              "prototype_match") \
+                              "prototype_match", "trajectory") \
                 or self._scenario is None:
             return
         if event.inaxes not in self._scn_zoom_axes():
@@ -3800,7 +3880,7 @@ class AircraftViewer:
         px0, x0, ax0 = self._scn_press
         self._scn_press = None
         if self.view not in ("scenario_results", "scenario_dims",
-                             "prototype_match") \
+                             "prototype_match", "trajectory") \
                 or self._scenario is None or x0 is None:
             return
         n = self._scenario["n"]
@@ -3914,6 +3994,16 @@ class AircraftViewer:
                       color="#555555", transform=ax2d.transAxes)
             return
 
+        # Without 3D GT the 3D / body-angle / roll panels cannot be scored, so
+        # only the 2D reprojection panel is shown. It keeps its normal top-slot
+        # 1/4 height (set above) -- identical to the with-GT panel, so the two can
+        # be compared visually -- with the lower three-quarters left empty.
+        has_gt = self._scenario.get("has_3d_gt", True)
+        if not has_gt:
+            for a in (ax3d, axang, axroll):
+                a.set_visible(False)
+        axes_on = [ax2d] + ([ax3d, axang, axroll] if has_gt else [])
+
         frames = s["frames"]
         # The N_GT / Cmp / Filt grid rows gate their aggregate curves; toggling a
         # row shows/hides it.
@@ -3937,53 +4027,54 @@ class AircraftViewer:
                        fontsize=10)
         ax2d.grid(True, linestyle=":", alpha=0.4)
         self._legend_if_labeled(ax2d)
-        ax2d.tick_params(labelbottom=False)
+        ax2d.tick_params(labelbottom=False)     # matches the with-GT 2D panel
 
-        if show_c:
-            ax3d.plot(frames, s["e3d"], color=SCN_COMPUTED, lw=1.6,
-                      label="Computed → GT")
-            self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
-                                       label=True)
-        if show_f:
-            self._plot_filtered_series(ax3d, s, "e3d")
-        ax3d.set_ylabel("3D error (m)")
-        ax3d.grid(True, linestyle=":", alpha=0.4)
-        self._legend_if_labeled(ax3d)
-        ax3d.tick_params(labelbottom=False)
+        if has_gt:
+            if show_c:
+                ax3d.plot(frames, s["e3d"], color=SCN_COMPUTED, lw=1.6,
+                          label="Computed → GT")
+                self._mark_rejected_frames(ax3d, frames, s["reject"], s["e3d"],
+                                           label=True)
+            if show_f:
+                self._plot_filtered_series(ax3d, s, "e3d")
+            ax3d.set_ylabel("3D error (m)")
+            ax3d.grid(True, linestyle=":", alpha=0.4)
+            self._legend_if_labeled(ax3d)
+            ax3d.tick_params(labelbottom=False)
 
-        # Body-axis angle (yaw+pitch) panel.
-        if show_c:
-            axang.plot(frames, s["body_angle"], color=SCN_COMPUTED, lw=1.6,
-                       label="Computed → GT")
-            self._mark_rejected_frames(axang, frames, s["reject"],
-                                       s["body_angle"], label=True)
-        if show_f:
-            self._plot_filtered_series(axang, s, "body_angle")
-        axang.set_ylabel("body angle err (°)")
-        axang.grid(True, linestyle=":", alpha=0.4)
-        self._legend_if_labeled(axang)
-        axang.tick_params(labelbottom=False)
+            # Body-axis angle (yaw+pitch) panel.
+            if show_c:
+                axang.plot(frames, s["body_angle"], color=SCN_COMPUTED, lw=1.6,
+                           label="Computed → GT")
+                self._mark_rejected_frames(axang, frames, s["reject"],
+                                           s["body_angle"], label=True)
+            if show_f:
+                self._plot_filtered_series(axang, s, "body_angle")
+            axang.set_ylabel("body angle err (°)")
+            axang.grid(True, linestyle=":", alpha=0.4)
+            self._legend_if_labeled(axang)
+            axang.tick_params(labelbottom=False)
 
-        # Roll panel (separate, since roll and body-pointing errors differ in
-        # scale and in how the filter behaves on each).
-        if show_c:
-            axroll.plot(frames, s["roll"], color=SCN_COMPUTED, lw=1.6,
-                        label="Computed → GT")
-            self._mark_rejected_frames(axroll, frames, s["reject"], s["roll"],
-                                       label=True)
-        if show_f:
-            self._plot_filtered_series(axroll, s, "roll")
-        axroll.set_ylabel("roll err (°)")
-        axroll.set_xlabel("frame")
-        axroll.grid(True, linestyle=":", alpha=0.4)
-        self._legend_if_labeled(axroll)
+            # Roll panel (separate, since roll and body-pointing errors differ in
+            # scale and in how the filter behaves on each).
+            if show_c:
+                axroll.plot(frames, s["roll"], color=SCN_COMPUTED, lw=1.6,
+                            label="Computed → GT")
+                self._mark_rejected_frames(axroll, frames, s["reject"], s["roll"],
+                                           label=True)
+            if show_f:
+                self._plot_filtered_series(axroll, s, "roll")
+            axroll.set_ylabel("roll err (°)")
+            axroll.set_xlabel("frame")
+            axroll.grid(True, linestyle=":", alpha=0.4)
+            self._legend_if_labeled(axroll)
 
         # (All aggregate statistics -- means, beats-noise and the who-wins
         # tallies -- now live in the dedicated "Scenario: Report" view, which
         # keeps these plots uncluttered.)
 
-        # Current-frame marker (click selects it) across all four panels.
-        for a in (ax2d, ax3d, axang, axroll):
+        # Current-frame marker (click selects it) across the shown panels.
+        for a in axes_on:
             a.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
                       alpha=0.6, zorder=4)
 
@@ -3991,7 +4082,7 @@ class AircraftViewer:
         # _scn_fit_ylim), within the drag-zoom X range when one is set.
         xlim = self._scn_xlim
         if xlim is not None:
-            for a in (ax2d, ax3d, axang, axroll):
+            for a in axes_on:
                 a.set_xlim(*xlim)
         f = s.get("filtered") if show_f else None
         for a, kc, kf, extra in (
@@ -4000,6 +4091,8 @@ class AircraftViewer:
                 (ax3d, "e3d", "e3d", []),
                 (axang, "body_angle", "body_angle", []),
                 (axroll, "roll", "roll", [])):
+            if a not in axes_on:
+                continue
             series = list(extra)
             if show_c:
                 series.append((frames, s[kc], SCN_COMPUTED))
@@ -4048,14 +4141,28 @@ class AircraftViewer:
                                 "ws_c", "ws_f", "ws_gt",
                                 "al_c", "al_f", "al_gt", "reject")}
 
+        has_gt = self._scenario.get("has_3d_gt", True)
+        dims_ref = self._scenario.get("dims_ref")
+
         def _val(stat, key):
             return stat[key] if (stat is not None and key in stat) else np.nan
 
+        def _gtval(stat, key):
+            """GT dimension from the 3D-GT aircraft, else the external dims_ref."""
+            if stat is not None and key in stat:
+                return stat[key]
+            if dims_ref is not None and key in dims_ref:
+                return float(dims_ref[key])
+            return np.nan
+
         for i, d in enumerate(self._scenario["docs"]):
             gt = algo.aircraft_stats(d, "GT")
-            if gt is None or "wing_span" not in gt:   # need the full GT aircraft
-                continue
             co = algo.aircraft_stats(d, "Computed")
+            if has_gt:
+                if gt is None or "wing_span" not in gt:   # need the full GT aircraft
+                    continue
+            elif co is None:                              # no 3D GT: gate on Computed
+                continue
             fo = None
             if filtered:
                 fd = self._filtered_doc(d)
@@ -4063,13 +4170,13 @@ class AircraftViewer:
             cols["frames"].append(i)
             cols["bl_c"].append(_val(co, "body_len"))
             cols["bl_f"].append(_val(fo, "body_len"))
-            cols["bl_gt"].append(_val(gt, "body_len"))
+            cols["bl_gt"].append(_gtval(gt, "body_len"))
             cols["ws_c"].append(_val(co, "wing_span"))
             cols["ws_f"].append(_val(fo, "wing_span"))
-            cols["ws_gt"].append(_val(gt, "wing_span"))
+            cols["ws_gt"].append(_gtval(gt, "wing_span"))
             cols["al_c"].append(_val(co, "cross"))
             cols["al_f"].append(_val(fo, "cross"))
-            cols["al_gt"].append(_val(gt, "cross"))
+            cols["al_gt"].append(_gtval(gt, "cross"))
             rej = d.get("Rejection")
             cols["reject"].append(bool(rej.get("reject")) if rej else False)
         if not cols["frames"]:
@@ -4150,6 +4257,224 @@ class AircraftViewer:
                     pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
                     ax.set_ylim(vals.min() - pad, vals.max() + pad)
 
+    # ----------------------------------- 3D-trajectory values over frames #
+    def _world_pose(self, doc, variant):
+        """(centre xyz, ypr deg) of a variant's aircraft in the world ENU frame,
+        or None.
+
+        The reconstruction lives in the *camera* frame, which re-points every
+        frame to track the aircraft at ``centre + lock-delta`` (see
+        [[gimbal-stabilizer-filter]]). Reading the raw camera-frame centre
+        therefore shows the lock-delta as X/Y jitter, not the true flight path.
+        Left-multiplying the camera-frame pose by the frame's gimbal
+        camera->world rotation (``ru.stabilizer_rotation`` from ``Gimbal_pose``)
+        removes the re-pointing and yields the true world position; the body
+        rotation is mapped the same way and decoded to yaw/pitch/roll. Yaw is
+        negated to match the dataset's clockwise-from-North convention (pitch and
+        roll already agree -- validated against the generator's trajectory).
+
+        When the frame carries no ``Gimbal_pose`` (e.g. a scenario without the
+        gimbal file) the raw camera-frame values are returned unchanged.
+        """
+        st = algo.aircraft_stats(doc, variant)
+        if st is None or "ypr" not in st:          # need the full aircraft
+            return None
+        gp = doc.get("Gimbal_pose")
+        if gp is None:
+            return np.asarray(st["xyz"], float), np.asarray(st["ypr"], float)
+        R = ru.stabilizer_rotation(gp["azimute"], gp["altitude"],
+                                   gp.get("roll", 0.0))
+        centre = R @ st["xyz"]
+        yaw, pitch, roll = ru.ypr_from_rotation(R @ st["R"])
+        return centre, np.degrees([-yaw, pitch, roll])
+
+    def _trajectory_series(self):
+        """Per-frame absolute trajectory *values* across the loaded scenario, or
+        None.
+
+        Aligned arrays over every frame carrying a full GT aircraft: position
+        ``x_*`` / ``y_*`` / ``z_*`` (m, aircraft centre in the world ENU frame:
+        X=East, Y=North, Z=Up), attitude ``yaw_*`` / ``pitch_*`` / ``roll_*``
+        (deg) and ``rng_*`` (m), with ``_c`` = Computed, ``_gt`` = GT and ``_f``
+        = Filtered. NaN where a variant has no geometry for that frame.
+        ``reject`` is the per-frame "joint constrained" verdict. Positions and
+        attitudes are mapped to the world frame by ``_world_pose`` (the raw
+        camera frame re-points every frame, so it does not show a flight path);
+        range is each variant's camera-to-aircraft distance ``|centre|`` (so
+        Computed/Filtered carry a real error, unlike the Range_meters anchor).
+        The filtered geometry comes from ``_filtered_doc``. None when no scenario
+        is loaded or no frame has a full GT aircraft.
+        """
+        if self._scenario is None:
+            return None
+        filtered = bool(self._scenario.get("filtered"))
+        keys = ("frames",
+                "x_c", "y_c", "z_c", "x_gt", "y_gt", "z_gt", "x_f", "y_f", "z_f",
+                "yaw_c", "pitch_c", "roll_c", "yaw_gt", "pitch_gt", "roll_gt",
+                "yaw_f", "pitch_f", "roll_f", "rng_c", "rng_gt", "rng_f",
+                "reject")
+        cols = {k: [] for k in keys}
+
+        def _put(name, pose):
+            centre, ypr = pose if pose is not None else (None, None)
+            cols[f"x_{name}"].append(float(centre[0]) if pose else np.nan)
+            cols[f"y_{name}"].append(float(centre[1]) if pose else np.nan)
+            cols[f"z_{name}"].append(float(centre[2]) if pose else np.nan)
+            cols[f"yaw_{name}"].append(float(ypr[0]) if pose else np.nan)
+            cols[f"pitch_{name}"].append(float(ypr[1]) if pose else np.nan)
+            cols[f"roll_{name}"].append(float(ypr[2]) if pose else np.nan)
+            # Range = camera-to-aircraft distance = |centre| (the camera sits at
+            # the world-frame origin). Each variant's own reconstructed centre, so
+            # Computed/Filtered carry a real range error -- unlike the
+            # Range_meters block, whose Computed slot is the solver's unestimated
+            # input anchor (== GT, 0 error).
+            cols[f"rng_{name}"].append(
+                float(np.linalg.norm(centre)) if pose else np.nan)
+
+        has_gt = self._scenario.get("has_3d_gt", True)
+        for i, d in enumerate(self._scenario["docs"]):
+            gt = self._world_pose(d, "GT")
+            co = self._world_pose(d, "Computed")
+            if has_gt:
+                if gt is None:                     # need the full GT aircraft
+                    continue
+            elif co is None:                       # no 3D GT: gate on Computed
+                continue
+            cols["frames"].append(i)
+            _put("gt", gt)                         # None -> all-NaN GT columns
+            _put("c", co)
+            fo = None
+            if filtered:
+                fd = self._filtered_doc(d)
+                fo = self._world_pose(fd, "Computed") if fd else None
+            _put("f", fo)
+            rej = d.get("Rejection")
+            cols["reject"].append(bool(rej.get("reject")) if rej else False)
+        if not cols["frames"]:
+            return None
+        out = {k: np.array(v) for k, v in cols.items()}
+        out["filtered"] = filtered
+        return out
+
+    @staticmethod
+    def _ang_diff(a, b):
+        """Signed (a - b) for angle series, wrapped to (-180, 180] degrees so the
+        yaw heading wrap does not show as a spurious ±360° spike."""
+        return (np.asarray(a, float) - np.asarray(b, float) + 180.0) % 360.0 \
+            - 180.0
+
+    def _render_trajectory(self):
+        """Trajectory over the scenario in seven stacked panels: X, Y, Z (m),
+        Yaw, Pitch, Roll (deg) and Range (m) per frame, in the world ENU frame.
+
+        Two modes, toggled with the Space key (``self._traj_diff``):
+
+        * absolute (default) -- each panel overlays the GT reference (dark grey),
+          the Computed reconstruction (blue) and -- after Filter All -- the
+          Filtered trajectory (dashed cyan), so the flight path is read directly
+          against ground truth.
+        * difference -- each panel plots the GT-relative errors ``GT − Computed``
+          (blue) and ``GT − Filtered`` (dashed cyan) about a zero GT line, so the
+          residuals are read directly (angle panels wrap to ±180°).
+
+        Rejected frames are shaded red; shares the scenario zoom / click-to-frame
+        interaction."""
+        axes = self._ax_traj
+        x, _, w, _ = AXES_RECT
+        top, bot, gap = 0.93, 0.07, 0.008        # seven-panel stack
+        h = (top - bot - gap * (len(axes) - 1)) / len(axes)
+        for k, a in enumerate(axes):
+            a.set_position([x, top - h - k * (h + gap), w, h])
+            a.clear()
+            a.set_visible(True)
+
+        s = self._trajectory_series()
+        if s is None:
+            for a in axes[1:]:
+                a.set_visible(False)
+            axes[0].set_axis_off()
+            msg = ("Load a scenario (Load Scenario)" if self._scenario is None
+                   else "Press Solve Full to compute the scenario")
+            axes[0].text(0.5, 0.5, msg, ha="center", va="center", fontsize=12,
+                         color="#555555", transform=axes[0].transAxes)
+            return
+
+        frames = s["frames"]
+        diff = self._traj_diff
+        show_c = self._variant_curve_visible("Computed")
+        show_f = self._variant_curve_visible(FILT)
+        has_f = s["filtered"] and show_f
+        # (computed key, filtered key, GT key, ylabel, is_angle)
+        panels = [
+            ("x_c", "x_f", "x_gt", "X East (m)", False),
+            ("y_c", "y_f", "y_gt", "Y North (m)", False),
+            ("z_c", "z_f", "z_gt", "Z Up (m)", False),
+            ("yaw_c", "yaw_f", "yaw_gt", "Yaw (°)", True),
+            ("pitch_c", "pitch_f", "pitch_gt", "Pitch (°)", True),
+            ("roll_c", "roll_f", "roll_gt", "Roll (°)", True),
+            ("rng_c", "rng_f", "rng_gt", "Range (m)", False),
+        ]
+        xlim = self._scn_xlim
+        for ax, (kc, kf, kg, ylabel, is_angle) in zip(axes, panels):
+            fit = []                              # series driving the Y-fit
+            if diff:
+                sub = self._ang_diff if is_angle else \
+                    (lambda a, b: np.asarray(a, float) - np.asarray(b, float))
+                ax.axhline(0.0, color=SCN_GT, lw=1.2, label="GT")
+                if show_c:
+                    dc = sub(s[kg], s[kc])
+                    ax.plot(frames, dc, color=SCN_COMPUTED, lw=1.2,
+                            label="GT − Computed")
+                    self._mark_rejected_frames(ax, frames, s["reject"], dc)
+                    fit.append(dc)
+                if has_f:
+                    df = sub(s[kg], s[kf])
+                    ax.plot(frames, df, color=SCN_FILTERED, lw=1.2, ls="--",
+                            label="GT − Filtered")
+                    fit.append(df)
+                fit.append(np.zeros_like(frames, float))
+                ax.set_ylabel("Δ " + ylabel)
+            else:
+                ax.plot(frames, s[kg], color=SCN_GT, lw=1.6, label="GT")
+                fit.append(s[kg])
+                if show_c:
+                    ax.plot(frames, s[kc], color=SCN_COMPUTED, lw=1.2,
+                            label="Computed")
+                    self._mark_rejected_frames(ax, frames, s["reject"], s[kc])
+                    fit.append(s[kc])
+                if has_f:
+                    ax.plot(frames, s[kf], color=SCN_FILTERED, lw=1.2, ls="--",
+                            label="Filtered")
+                    fit.append(s[kf])
+                ax.set_ylabel(ylabel)
+            ax.grid(True, linestyle=":", alpha=0.4)
+            self._legend_if_labeled(ax)
+            ax.axvline(self._frame_idx, color="black", lw=1.0, ls="--",
+                       alpha=0.6, zorder=4)
+            ax._traj_fit = fit                    # stash for the x-zoom refit
+        mode = "GT − Computed / GT − Filtered" if diff else "value per frame vs GT"
+        axes[0].set_title(
+            f"3D trajectory (world ENU) — {mode}   "
+            "(Space: toggle diff · drag: zoom · click: frame · dbl-click: reset)",
+            fontsize=10)
+        for a in axes[:-1]:
+            a.tick_params(labelbottom=False)
+        axes[-1].set_xlabel("frame")
+
+        # Honor the shared x-zoom and refit each panel's Y over the visible range.
+        if xlim is not None:
+            lo, hi = xlim
+            m = (frames >= lo) & (frames <= hi)
+            for ax in axes:
+                ax.set_xlim(lo, hi)
+                vals = np.concatenate([np.asarray(sr, float)[m]
+                                       for sr in ax._traj_fit]) if m.any() \
+                    else np.array([])
+                vals = vals[np.isfinite(vals)]
+                if vals.size:
+                    pad = 0.05 * (float(vals.max() - vals.min()) or 1.0)
+                    ax.set_ylim(vals.min() - pad, vals.max() + pad)
+
     def _scenario_report_lines(self):
         """Build the Scenario: Report text (list of lines), or None.
 
@@ -4162,6 +4487,8 @@ class AircraftViewer:
         s = self._scenario_error_series()
         if s is None:
             return None
+        has_gt = self._scenario.get("has_3d_gt", True)
+        dims_ref = self._scenario.get("dims_ref")
         frames = s["frames"]
         n = len(frames)
         beat = int(np.sum(s["e2d_c"] < s["e2d_n"]))     # computed beats noise
@@ -4171,10 +4498,13 @@ class AircraftViewer:
             f"  2D computed   : {np.nanmean(s['e2d_c']):7.2f} px (mean)",
             f"  2D noisy base : {np.nanmean(s['e2d_n']):7.2f} px (mean)",
             f"  2D beats noise: {beat}/{n} frames",
-            f"  3D computed   : {np.nanmean(s['e3d']):7.3f} m  (mean)",
-            f"  body angle    : {np.nanmean(s['body_angle']):7.2f} °  (mean)",
-            f"  roll          : {np.nanmean(s['roll']):7.2f} °  (mean)",
         ]
+        if has_gt:   # the 3D-scored metrics need 3D ground truth
+            rows += [
+                f"  3D computed   : {np.nanmean(s['e3d']):7.3f} m  (mean)",
+                f"  body angle    : {np.nanmean(s['body_angle']):7.2f} °  (mean)",
+                f"  roll          : {np.nanmean(s['roll']):7.2f} °  (mean)",
+            ]
         if s.get("has_verdict"):
             rej_n = int(np.sum(s["reject"]))
             rows.append(f"  rejected      : {rej_n}/{n} frames")
@@ -4187,16 +4517,20 @@ class AircraftViewer:
             fe3 = np.array([fmap3.get(int(fr), np.nan) for fr in frames])
             beat_fn = int(np.sum(fe2 < s["e2d_n"]))     # filtered beats noise
             beat_fc = int(np.sum(fe2 < s["e2d_c"]))     # filtered beats Computed
-            beat_fc3 = int(np.sum(fe3 < s["e3d"]))      # filtered beats Computed 3D
             rows += [
                 "",
                 "FILTERED TRAJECTORY  (Filtered vs GT)",
                 f"  2D filtered   : {np.nanmean(f['e2d']):7.2f} px (mean)",
-                f"  3D filtered   : {np.nanmean(f['e3d']):7.3f} m  (mean)",
+            ]
+            if has_gt:
+                rows.append(f"  3D filtered   : {np.nanmean(f['e3d']):7.3f} m  (mean)")
+            rows += [
                 f"  2D filt<noise : {beat_fn}/{n} frames",
                 f"  2D filt<comp  : {beat_fc}/{n} frames",
-                f"  3D filt<comp  : {beat_fc3}/{n} frames",
             ]
+            if has_gt:
+                beat_fc3 = int(np.sum(fe3 < s["e3d"]))  # filtered beats Computed 3D
+                rows.append(f"  3D filt<comp  : {beat_fc3}/{n} frames")
             # Who wins 2D: smallest 2D error among noisy / filtered / computed
             # (percentages over frames where all three are defined, sum 100%).
             stack = np.vstack([s["e2d_n"], fe2, s["e2d_c"]])
@@ -4229,7 +4563,7 @@ class AircraftViewer:
                 ]
 
         sd = self._scenario_dims_series()
-        if sd is not None:
+        if sd is not None and (has_gt or dims_ref is not None):
             def _derr(vk, gk):
                 e = np.abs(sd[vk] - sd[gk])
                 return np.nanmean(e) if np.any(np.isfinite(e)) else np.nan
@@ -5664,6 +5998,12 @@ class AircraftViewer:
             return
         if self.view == "edit":
             self._on_key_edit(event.key)
+            return
+        if self.view == "trajectory":
+            if event.key == " ":                 # toggle absolute / GT-diff mode
+                self._traj_diff = not self._traj_diff
+                self.render()
+                self.fig.canvas.draw_idle()
             return
         if self.view not in ("3d", "results"):
             return
